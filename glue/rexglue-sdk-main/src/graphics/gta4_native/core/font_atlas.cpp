@@ -51,9 +51,18 @@ const VectorFontAtlas* FindVectorFontAtlas(VectorFontSet set, size_t atlas_index
     auto path = rex::filesystem::GetResourcesFolder() / "font_atlases" / atlas.filename;
     std::error_code error;
     if (!std::filesystem::is_regular_file(path, error)) {
-#ifdef GTA4_NATIVE_FONT_ASSET_ROOT
-      path = std::filesystem::path(GTA4_NATIVE_FONT_ASSET_ROOT) / atlas.filename;
+#if REX_PLATFORM_PS4
+      const auto user_path =
+          rex::filesystem::GetUserFolder() / "LibertyRecomp" / "font_atlases" / atlas.filename;
+      if (std::filesystem::is_regular_file(user_path, error)) {
+        path = user_path;
+      } else
 #endif
+      {
+#ifdef GTA4_NATIVE_FONT_ASSET_ROOT
+        path = std::filesystem::path(GTA4_NATIVE_FONT_ASSET_ROOT) / atlas.filename;
+#endif
+      }
     }
     std::ifstream stream(path, std::ios::binary | std::ios::ate);
     const auto size = stream ? stream.tellg() : std::streampos(-1);

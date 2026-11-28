@@ -34,8 +34,8 @@ std::filesystem::path GetResourcesFolder() {
       return std::filesystem::path(*override_dir);
     }
   }
-#if REX_PLATFORM_PS5
-  return std::filesystem::path("/app0/Resources");  // [ps5 port] in the app package
+#if REX_PLATFORM_PS5 || REX_PLATFORM_PS4
+  return std::filesystem::path("/app0/Resources");  // [ps5/ps4 port] in the app package
 #endif
   return GetExecutableFolder().parent_path() / "Resources";
 }

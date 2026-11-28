@@ -340,8 +340,13 @@ if(REXGLUE_USE_VULKAN)
         "${GTA4_NATIVE_SHADER_CACHE_ROOT}"
         "${GTA4_NATIVE_SMOLV_ROOT}"
     )
+    if(PS5 OR PS4)
+        set(_gta4_native_font_asset_root "/app0/Resources/font_atlases")
+    else()
+        set(_gta4_native_font_asset_root "${LIBERTY_RECOMP_WORKSPACE_ROOT}/LibertyRecompLib/font_atlases")
+    endif()
     target_compile_definitions(rexgpu-gta4-native PRIVATE
-        GTA4_NATIVE_FONT_ASSET_ROOT="${LIBERTY_RECOMP_WORKSPACE_ROOT}/LibertyRecompLib/font_atlases"
+        GTA4_NATIVE_FONT_ASSET_ROOT="${_gta4_native_font_asset_root}"
     )
     target_link_libraries(rexgpu-gta4-native PRIVATE
         libzstd_static

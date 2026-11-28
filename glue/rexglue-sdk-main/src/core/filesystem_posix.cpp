@@ -61,8 +61,8 @@ std::filesystem::path GetExecutablePath() {
   if (dladdr(reinterpret_cast<const void*>(&GetExecutablePath), &info) && info.dli_fname) {
     return info.dli_fname;
   }
-#elif REX_PLATFORM_PS5
-  // [ps5 port] the app package is mounted at /app0.
+#elif REX_PLATFORM_PS5 || REX_PLATFORM_PS4
+  // [ps5/ps4 port] the app package is mounted at /app0.
   return std::filesystem::path("/app0/eboot.bin");
 #endif
   char buff[FILENAME_MAX] = "";

@@ -10,6 +10,7 @@
 #include <limits>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <unordered_set>
 #include <vector>
 
@@ -143,8 +144,13 @@ struct Atlas {
 const Atlas& Manifest(std::string_view profile, uint32_t logical) {
   static const auto all = [] {
     std::array<std::array<Atlas, 3>, 3> result{};
-    const auto root =
-        rex::filesystem::GetResourcesFolder() / "font_atlases";
+    auto root = rex::filesystem::GetResourcesFolder() / "font_atlases";
+#if REX_PLATFORM_PS4
+    std::error_code root_error;
+    if (!std::filesystem::is_directory(root, root_error)) {
+      root = rex::filesystem::GetUserFolder() / "LibertyRecomp" / "font_atlases";
+    }
+#endif
     const std::array<std::string, 3> profiles = {"gta4", "tlad", "tbogt"};
     for (size_t p = 0; p < profiles.size(); ++p) {
       const auto folder = p ? root / profiles[p] : root;
