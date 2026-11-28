@@ -4821,9 +4821,15 @@ SurfaceDescriptor CaptureSurfaceDescriptor(uint8_t* base, uint32_t surface) {
 }
 
 uint32_t EncodeNativeFetchAddress(uint32_t address) {
+#if REX_PLATFORM_PS4
+  // PS4 maps the 0xE0000000 physical heap without the 4 KB physical bias so
+  // Orbis direct-memory aliases stay 16 KB-aligned (see PhysicalHeap::GetPhysicalAddress).
+  return address & 0x1FFFFFFF;
+#else
   const uint32_t page = std::rotl(address, 12) & 0xFFF;
   const uint32_t bank = (page + 512) & 0x1000;
   return bank + (address & 0x1FFFFFFF);
+#endif
 }
 
 int32_t TruncateViewportCoordinate(float value) {
@@ -5813,6 +5819,11 @@ extern "C" void sub_82A4A3C8(PPCContext& ctx, uint8_t* base) {
   RecordNativeResourceLock(resource, range_base, pointer, size, flags, ctx.lr);
   UpdateResourceLockCount(base, resource, 256);
 
+#if REX_PLATFORM_PS4
+  // On PS4, physical heaps are already WB-cached, 0xE0000000 carries no 4 KB
+  // bank offset, and 0xC0000000 aliases above 16 MiB are not pre-mapped.
+  ctx.r3.u32 = pointer;
+#else
   if (flags & 0x10u) {
     const uint32_t page = std::rotl(pointer, 12) & 0xFFFu;
     const uint32_t bank = (page + 512u) & 0x1000u;
@@ -5820,6 +5831,7 @@ extern "C" void sub_82A4A3C8(PPCContext& ctx, uint8_t* base) {
   } else {
     ctx.r3.u32 = pointer;
   }
+#endif
 }
 
 extern "C" void sub_82A4A600(PPCContext& ctx, uint8_t* base) {
