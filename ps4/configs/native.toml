@@ -6,8 +6,8 @@ guest_cache_device = false
 log_level = "warn"
 gta4_ps4_trace = false
 
-# First 3D frame hangs the GPU in texture prep with GPU detile; detile on the CPU.
-gta4_native_gpu_detile = false
+# GPU texture detile uses SSBO descriptors (Format::MUBUF V#) instead of BDA FLAT addressing.
+gta4_native_gpu_detile = true
 
 # Xbox 360 / Android render target sizes (the 4096x4096 point-shadow cache ran out of GPU memory).
 gta4_shadow_map_base_size = 256

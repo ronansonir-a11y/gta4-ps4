@@ -839,8 +839,8 @@ void LogFrameTimeline(uint32_t frame) {
 std::atomic<uint64_t> g_worker_ring_draws{0}, g_worker_ring_fallbacks{0};
 std::atomic<uint64_t> g_worker_ring_checked{0}, g_worker_ring_mismatches{0};
 // TEMP: rendering-scope breaks by source line (perf investigation).
-std::array<std::atomic<uint32_t>, 40000> g_rendering_end_sites{};
-std::array<std::atomic<uint32_t>, 40000> g_barrier_sites{};
+std::array<std::atomic<uint32_t>, 65536> g_rendering_end_sites{};
+std::array<std::atomic<uint32_t>, 65536> g_barrier_sites{};
 std::array<std::atomic<uint32_t>, 4096> g_rendering_split_reasons{};
 // TEMP: resolve-class GPU work per call site, and resolve reuse totals.
 std::array<std::atomic<uint32_t>, 65536> g_resolve_sites{};
@@ -6837,17 +6837,8 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
   // GPU detiling: plain block copies of 4-16 byte blocks (CopySwapBlock);
   // block-to-pixel and DXT3A conversions and font candidates (identified by
   // their converted bytes) stay on the CPU.
-  const bool ps4_force_cpu_small_tiled_texture = REX_PLATFORM_PS4 && info.is_tiled &&
-      info.width <= 31 && info.height <= 31;
-  // Keep the compressed tiled logo textures on the CPU detile path on PS4.
-  // Their draws are small splash-screen quads, and the earlier DXT1 GPU
-  // detile probe stalled the console.
-  const bool ps4_force_cpu_tiled_logo_texture = REX_PLATFORM_PS4 && info.is_tiled &&
-      (base_format == xenos::TextureFormat::k_DXT1 ||
-       base_format == xenos::TextureFormat::k_DXT4_5);
   const bool gpu_detile =
-      !t_force_cpu_texture_detile && !ps4_force_cpu_small_tiled_texture &&
-      !ps4_force_cpu_tiled_logo_texture &&
+      !t_force_cpu_texture_detile &&
       REXCVAR_GET(gta4_native_gpu_detile) &&
       texture_detile_available_.load(std::memory_order_acquire) && !vector_font_candidate &&
       base_format != xenos::TextureFormat::k_CTX1 && base_format != xenos::TextureFormat::k_DXN &&
@@ -6877,29 +6868,44 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
   if (!gpu_detile) {
     raw_content_hash = 0x9E3779B97F4A7C15ull;
     for (uint32_t mip = info.mip_min_level; mip <= info.mip_max_level && raw_content_hash; ++mip) {
+      uint32_t mip_width = 0;
+      uint32_t mip_height = 0;
+      info.GetMipSize(mip, &mip_width, &mip_height);
       const uint32_t mip_depth =
           is_3d ? std::max((info.depth + 1) >> mip, uint32_t(1)) : uint32_t(1);
       const TextureExtent guest_extent = info.GetMipExtent(mip, true);
+      const bool convert_block_to_pixels =
+          decode_dxt || base_format == xenos::TextureFormat::k_CTX1 ||
+          base_format == xenos::TextureFormat::k_DXN ||
+          base_format == xenos::TextureFormat::k_DXT5A;
+      const uint32_t raw_block_width =
+          convert_block_to_pixels
+              ? guest_extent.block_width
+              : rex::round_up(mip_width, guest_format_info->block_width) /
+                    guest_format_info->block_width;
+      const uint32_t raw_block_height =
+          convert_block_to_pixels
+              ? guest_extent.block_height
+              : rex::round_up(mip_height, guest_format_info->block_height) /
+                    guest_format_info->block_height;
       uint32_t packed_x = 0, packed_y = 0;
       const uint32_t mip_address = info.GetMipLocation(mip, &packed_x, &packed_y, true);
       const texture_util::TextureGuestLayout::Level& level_layout =
           mip == 0 ? guest_layout.base : guest_layout.mips[mip];
-      // The span the conversion reads, as the GPU-detile path describes it.
+      // The span the conversion reads, matching Xenia's tiled upper bound.
       const uint64_t pitch_h = guest_extent.block_pitch_h;
       uint64_t span = 0;
       if (info.is_tiled) {
-        const uint64_t aligned_pitch = (pitch_h + 31) & ~uint64_t(31);
-        if (is_3d) {
-          const uint64_t aligned_height = (uint64_t(guest_extent.block_pitch_v) + 31) & ~uint64_t(31);
-          const uint64_t aligned_depth = (uint64_t(mip_depth) + 3) & ~uint64_t(3);
-          span = aligned_pitch * aligned_height * aligned_depth << guest_bytes_per_block_log2;
-        } else {
-          const uint64_t rows = (uint64_t(packed_y) + guest_extent.block_height + 31) & ~uint64_t(31);
-          span = aligned_pitch * rows << guest_bytes_per_block_log2;
-        }
-      } else {
+        span = is_3d ? texture_util::GetTiledAddressUpperBound3D(
+                           packed_x + raw_block_width, packed_y + raw_block_height, mip_depth,
+                           guest_extent.block_pitch_h, guest_extent.block_pitch_v,
+                           guest_bytes_per_block_log2)
+                     : texture_util::GetTiledAddressUpperBound2D(
+                           packed_x + raw_block_width, packed_y + raw_block_height,
+                           guest_extent.block_pitch_h, guest_bytes_per_block_log2);
+      } else if (raw_block_width && raw_block_height && mip_depth) {
         span = ((uint64_t(mip_depth - 1) * guest_extent.block_pitch_v + packed_y +
-                 guest_extent.block_height - 1) * pitch_h + packed_x + guest_extent.block_width)
+                 raw_block_height - 1) * pitch_h + packed_x + raw_block_width)
                << guest_bytes_per_block_log2;
       }
       const uint32_t subresource_count = is_3d ? 1 : array_layer_count;
@@ -7007,34 +7013,43 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
       converted_size = payload_offset + static_cast<size_t>(subresource_payload_size);
       const uint8_t* layer_source = source + size_t(layer) * level_layout.array_slice_stride_bytes;
       if (gpu_detile && detile_describable) {
-        // The raw span the shader may read: the tile-aligned surface (tiled
-        // addressing permutes blocks within it) or the linear extent.
+        // The raw span the shader may read: Xenia's tile-addressed upper bound
+        // (including 3D 8-slice portions and packed-mip offsets) or linear extent.
         const uint64_t pitch_h = guest_extent.block_pitch_h;
         uint64_t span = 0;
         if (info.is_tiled) {
-          const uint64_t aligned_pitch = (pitch_h + 31) & ~uint64_t(31);
-          if (is_3d) {
-            const uint64_t aligned_height = (uint64_t(guest_extent.block_pitch_v) + 31) & ~uint64_t(31);
-            const uint64_t aligned_depth = (uint64_t(mip_depth) + 3) & ~uint64_t(3);
-            span = aligned_pitch * aligned_height * aligned_depth << guest_bytes_per_block_log2;
-          } else {
-            const uint64_t rows =
-                (uint64_t(packed_offset_y) + copy_block_height + 31) & ~uint64_t(31);
-            span = aligned_pitch * rows << guest_bytes_per_block_log2;
-          }
-        } else {
+          span = is_3d ? texture_util::GetTiledAddressUpperBound3D(
+                             packed_offset_x + copy_block_width,
+                             packed_offset_y + copy_block_height, mip_depth,
+                             guest_extent.block_pitch_h, guest_extent.block_pitch_v,
+                             guest_bytes_per_block_log2)
+                       : texture_util::GetTiledAddressUpperBound2D(
+                             packed_offset_x + copy_block_width,
+                             packed_offset_y + copy_block_height,
+                             guest_extent.block_pitch_h, guest_bytes_per_block_log2);
+        } else if (copy_block_width && copy_block_height && mip_depth) {
           span = ((uint64_t(mip_depth - 1) * guest_extent.block_pitch_v + packed_offset_y +
                    copy_block_height - 1) * pitch_h + packed_offset_x + copy_block_width)
                  << guest_bytes_per_block_log2;
         }
+        const uint64_t aligned_span = rex::round_up(span, uint64_t(sizeof(uint32_t)), false);
+        const size_t raw_offset = rex::round_up(raw_payload.size(), size_t(16), false);
         const uint64_t guest_start =
             uint64_t(mip_address) + uint64_t(layer) * level_layout.array_slice_stride_bytes;
-        if (!span || guest_start + span > 0x20000000ull || span > kMaximumResourcePayloadSize) {
+        constexpr uint64_t kMaxDetileWords = std::numeric_limits<uint32_t>::max();
+        if (!aligned_span || guest_start + aligned_span > 0x20000000ull ||
+            aligned_span > kMaximumResourcePayloadSize ||
+            uint64_t(raw_offset) + aligned_span > kMaximumResourcePayloadSize ||
+            (payload_offset & 3u) != 0 || (subresource_payload_size & 3u) != 0 ||
+            ((uint64_t(raw_offset) + aligned_span) >> 2) > kMaxDetileWords ||
+            ((uint64_t(payload_offset) + subresource_payload_size) >> 2) > kMaxDetileWords) {
           detile_describable = false;
         } else {
           NativeTextureResource::DetileJob job{};
-          job.raw_offset = rex::round_up(raw_payload.size(), size_t(16), false);
+          job.raw_offset = raw_offset;
+          job.raw_size = size_t(aligned_span);
           job.destination_offset = payload_offset;
+          job.destination_size = size_t(subresource_payload_size);
           job.block_width = copy_block_width;
           job.block_height = copy_block_height;
           job.depth = mip_depth;
@@ -7048,7 +7063,7 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
           job.destination_slice = host_extent.block_height * host_extent.block_pitch_h;
           // (the alignment gap zeroed, the layer copied once: not zeroed first)
           raw_payload.resize(job.raw_offset);
-          raw_payload.insert(raw_payload.end(), layer_source, layer_source + size_t(span));
+          raw_payload.insert(raw_payload.end(), layer_source, layer_source + job.raw_size);
           detile_jobs.push_back(job);
         }
       }
@@ -11188,6 +11203,9 @@ bool Gta4NativeGraphicsSystem::ActivateNativeFrameSlot(uint32_t slot) {
   std::swap(frame_descriptor_resolve_capacity_, secondary_frame_descriptor_resolve_capacity_);
   std::swap(frame_descriptor_combined_set_capacity_,
             secondary_frame_descriptor_combined_set_capacity_);
+  std::swap(texture_detile_descriptor_pools_, secondary_texture_detile_descriptor_pools_);
+  std::swap(texture_detile_descriptor_pool_index_,
+            secondary_texture_detile_descriptor_pool_index_);
   std::swap(content_probe_buffer_, secondary_content_probe_buffer_);
   std::swap(phone_content_probe_buffer_, secondary_phone_content_probe_buffer_);
   std::swap(tv_content_probe_buffer_, secondary_tv_content_probe_buffer_);
@@ -13791,7 +13809,9 @@ memory::Snapshot Gta4NativeGraphicsSystem::CollectNativeMemorySnapshot(uint32_t 
   snapshot.samplers_live = native_samplers_.size() + (null_sampler_ != VK_NULL_HANDLE);
   snapshot.descriptor_pools_live = uint64_t(descriptor_pool_ != VK_NULL_HANDLE) +
                                    uint64_t(frame_descriptor_pool_ != VK_NULL_HANDLE) +
-                                   uint64_t(secondary_frame_descriptor_pool_ != VK_NULL_HANDLE);
+                                   uint64_t(secondary_frame_descriptor_pool_ != VK_NULL_HANDLE) +
+                                   texture_detile_descriptor_pools_.size() +
+                                   secondary_texture_detile_descriptor_pools_.size();
   snapshot.frame_descriptor_draw_capacity =
       frame_descriptor_draw_capacity_ + secondary_frame_descriptor_draw_capacity_;
   snapshot.frame_descriptor_resolve_capacity =
@@ -17651,15 +17671,38 @@ bool Gta4NativeGraphicsSystem::CreateTextureDetileObjects() {
   const ui::vulkan::VulkanDevice* vulkan_device = vulkan_provider->vulkan_device();
   const auto& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
+
+  std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
+  for (uint32_t i = 0; i < bindings.size(); ++i) {
+    bindings[i].binding = i;
+    bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[i].descriptorCount = 1;
+    bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+  }
+  VkDescriptorSetLayoutCreateInfo set_layout_info{};
+  set_layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+  set_layout_info.bindingCount = uint32_t(bindings.size());
+  set_layout_info.pBindings = bindings.data();
+  if (dfn.vkCreateDescriptorSetLayout(device, &set_layout_info, nullptr,
+                                      &texture_detile_descriptor_set_layout_) != VK_SUCCESS) {
+    texture_detile_descriptor_set_layout_ = VK_NULL_HANDLE;
+    return false;
+  }
+
   VkPushConstantRange push_range{};
   push_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
   push_range.size = 56;
   VkPipelineLayoutCreateInfo layout_info{};
   layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+  layout_info.setLayoutCount = 1;
+  layout_info.pSetLayouts = &texture_detile_descriptor_set_layout_;
   layout_info.pushConstantRangeCount = 1;
   layout_info.pPushConstantRanges = &push_range;
   if (dfn.vkCreatePipelineLayout(device, &layout_info, nullptr, &texture_detile_pipeline_layout_) !=
       VK_SUCCESS) {
+    texture_detile_pipeline_layout_ = VK_NULL_HANDLE;
+    dfn.vkDestroyDescriptorSetLayout(device, texture_detile_descriptor_set_layout_, nullptr);
+    texture_detile_descriptor_set_layout_ = VK_NULL_HANDLE;
     return false;
   }
   VkShaderModuleCreateInfo module_info{};
@@ -17668,6 +17711,10 @@ bool Gta4NativeGraphicsSystem::CreateTextureDetileObjects() {
   module_info.pCode = gta4_native_texture_detile_cs;
   VkShaderModule module = VK_NULL_HANDLE;
   if (dfn.vkCreateShaderModule(device, &module_info, nullptr, &module) != VK_SUCCESS) {
+    dfn.vkDestroyPipelineLayout(device, texture_detile_pipeline_layout_, nullptr);
+    texture_detile_pipeline_layout_ = VK_NULL_HANDLE;
+    dfn.vkDestroyDescriptorSetLayout(device, texture_detile_descriptor_set_layout_, nullptr);
+    texture_detile_descriptor_set_layout_ = VK_NULL_HANDLE;
     return false;
   }
   VkComputePipelineCreateInfo pipeline_info{};
@@ -17682,29 +17729,151 @@ bool Gta4NativeGraphicsSystem::CreateTextureDetileObjects() {
   dfn.vkDestroyShaderModule(device, module, nullptr);
   if (result != VK_SUCCESS) {
     texture_detile_pipeline_ = VK_NULL_HANDLE;
+    dfn.vkDestroyPipelineLayout(device, texture_detile_pipeline_layout_, nullptr);
+    texture_detile_pipeline_layout_ = VK_NULL_HANDLE;
+    dfn.vkDestroyDescriptorSetLayout(device, texture_detile_descriptor_set_layout_, nullptr);
+    texture_detile_descriptor_set_layout_ = VK_NULL_HANDLE;
     return false;
   }
   texture_detile_available_.store(true, std::memory_order_release);
   return true;
 }
 
+bool Gta4NativeGraphicsSystem::ResetTextureDetileDescriptorPools() {
+  texture_detile_descriptor_pool_index_ = 0;
+  if (texture_detile_descriptor_pools_.empty()) {
+    return true;
+  }
+  auto* vulkan_provider = static_cast<ui::vulkan::VulkanProvider*>(provider_.get());
+  const ui::vulkan::VulkanDevice* vulkan_device =
+      vulkan_provider ? vulkan_provider->vulkan_device() : nullptr;
+  if (!vulkan_device) {
+    return false;
+  }
+  const auto& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  for (VkDescriptorPool pool : texture_detile_descriptor_pools_) {
+    if (pool && dfn.vkResetDescriptorPool(device, pool, 0) != VK_SUCCESS) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool Gta4NativeGraphicsSystem::AllocateTextureDetileDescriptorSet(VkDescriptorSet& set) {
+  set = VK_NULL_HANDLE;
+  if (!texture_detile_descriptor_set_layout_) {
+    return false;
+  }
+  auto* vulkan_provider = static_cast<ui::vulkan::VulkanProvider*>(provider_.get());
+  const ui::vulkan::VulkanDevice* vulkan_device =
+      vulkan_provider ? vulkan_provider->vulkan_device() : nullptr;
+  if (!vulkan_device) {
+    return false;
+  }
+  const auto& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  constexpr uint32_t kSetsPerPool = 64;
+
+  while (true) {
+    bool fresh_pool = false;
+    if (texture_detile_descriptor_pool_index_ >= texture_detile_descriptor_pools_.size()) {
+      VkDescriptorPoolSize pool_size{};
+      pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      pool_size.descriptorCount = kSetsPerPool * 2;
+      VkDescriptorPoolCreateInfo pool_info{};
+      pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+      pool_info.maxSets = kSetsPerPool;
+      pool_info.poolSizeCount = 1;
+      pool_info.pPoolSizes = &pool_size;
+      VkDescriptorPool pool = VK_NULL_HANDLE;
+      if (dfn.vkCreateDescriptorPool(device, &pool_info, nullptr, &pool) != VK_SUCCESS) {
+        return false;
+      }
+      texture_detile_descriptor_pools_.push_back(pool);
+      fresh_pool = true;
+    }
+
+    VkDescriptorSetAllocateInfo allocate_info{};
+    allocate_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    allocate_info.descriptorPool =
+        texture_detile_descriptor_pools_[texture_detile_descriptor_pool_index_];
+    allocate_info.descriptorSetCount = 1;
+    allocate_info.pSetLayouts = &texture_detile_descriptor_set_layout_;
+    const VkResult result = dfn.vkAllocateDescriptorSets(device, &allocate_info, &set);
+    if (result == VK_SUCCESS) {
+      return true;
+    }
+    if (fresh_pool ||
+        (result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL)) {
+      return false;
+    }
+    ++texture_detile_descriptor_pool_index_;
+  }
+}
+
 bool Gta4NativeGraphicsSystem::RecordTextureDetile(
     VkCommandBuffer command_buffer, const std::shared_ptr<const NativeTextureResource>& texture,
     const NativeUploadAllocation& raw, const NativeUploadAllocation& converted) {
-  if (!texture_detile_pipeline_ || !raw.device_address || !converted.device_address) return false;
+  if (!texture_detile_pipeline_ || !texture_detile_pipeline_layout_ || !texture ||
+      texture->detile_jobs.empty() || !raw.buffer || !converted.buffer ||
+      texture->payload.empty() || !texture->converted_payload_size ||
+      (texture->payload.size() & 3u) != 0 || (texture->converted_payload_size & 3u) != 0) {
+    return false;
+  }
+  VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+  if (!AllocateTextureDetileDescriptorSet(descriptor_set)) {
+    return false;
+  }
   auto* vulkan_provider = static_cast<ui::vulkan::VulkanProvider*>(provider_.get());
   const auto& dfn = vulkan_provider->vulkan_device()->functions();
+  const VkDevice device = vulkan_provider->vulkan_device()->device();
+
+  std::array<VkDescriptorBufferInfo, 2> buffer_infos{};
+  buffer_infos[0].buffer = raw.buffer;
+  buffer_infos[0].offset = raw.offset;
+  buffer_infos[0].range = VkDeviceSize(texture->payload.size());
+  buffer_infos[1].buffer = converted.buffer;
+  buffer_infos[1].offset = converted.offset;
+  buffer_infos[1].range = VkDeviceSize(texture->converted_payload_size);
+
+  std::array<VkWriteDescriptorSet, 2> writes{};
+  for (uint32_t binding = 0; binding < writes.size(); ++binding) {
+    writes[binding].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[binding].dstSet = descriptor_set;
+    writes[binding].dstBinding = binding;
+    writes[binding].descriptorCount = 1;
+    writes[binding].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[binding].pBufferInfo = &buffer_infos[binding];
+  }
+  dfn.vkUpdateDescriptorSets(device, uint32_t(writes.size()), writes.data(), 0, nullptr);
+
   struct Push {
-    uint64_t source;
-    uint64_t destination;
+    uint32_t source_word_offset;
+    uint32_t source_word_count;
+    uint32_t destination_word_offset;
+    uint32_t destination_word_count;
     uint32_t block_width, block_height, depth, pitch_h, pitch_v, flags, packed_x, packed_y,
         destination_pitch, destination_slice;
   };
   static_assert(sizeof(Push) == 56);
+
+  VkMemoryBarrier host_barrier{};
+  host_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  host_barrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+  host_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  dfn.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_HOST_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &host_barrier, 0, nullptr,
+                           0, nullptr);
+
   dfn.vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, texture_detile_pipeline_);
+  dfn.vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                              texture_detile_pipeline_layout_, 0, 1, &descriptor_set, 0, nullptr);
   for (const NativeTextureResource::DetileJob& job : texture->detile_jobs) {
-    const Push push{raw.device_address + job.raw_offset,
-                    converted.device_address + job.destination_offset,
+    const Push push{uint32_t(job.raw_offset >> 2),
+                    uint32_t(job.raw_size >> 2),
+                    uint32_t(job.destination_offset >> 2),
+                    uint32_t(job.destination_size >> 2),
                     job.block_width,
                     job.block_height,
                     job.depth,
@@ -19042,6 +19211,8 @@ bool Gta4NativeGraphicsSystem::EnsureFrameUploadCapacity(
     required_capacity = aligned_offset + size;
   };
 
+  const VkDeviceSize detile_alignment =
+      std::max<VkDeviceSize>(16, vulkan_device->properties().minStorageBufferOffsetAlignment);
   std::unordered_set<uint64_t> pending_texture_generations;
   auto add_texture = [&](const std::shared_ptr<const NativeTextureResource>& texture) {
     if (!texture || texture->gpu_produced || texture->payload.empty() ||
@@ -19049,8 +19220,11 @@ bool Gta4NativeGraphicsSystem::EnsureFrameUploadCapacity(
         !pending_texture_generations.insert(texture->generation).second) {
       return;
     }
-    add_allocation(VkDeviceSize(texture->payload.size()), 16);
-    if (!texture->detile_jobs.empty()) add_allocation(VkDeviceSize(texture->converted_payload_size), 16);
+    const VkDeviceSize alignment = texture->detile_jobs.empty() ? VkDeviceSize(16) : detile_alignment;
+    add_allocation(VkDeviceSize(texture->payload.size()), alignment);
+    if (!texture->detile_jobs.empty()) {
+      add_allocation(VkDeviceSize(texture->converted_payload_size), alignment);
+    }
   };
   add_texture(present_source);
 
@@ -19288,6 +19462,8 @@ bool Gta4NativeGraphicsSystem::EnsureFrameUploadCapacityFast(
 
   // Same plan as EnsureFrameUploadCapacity, deduplicated through reusable flat
   // sets instead of node-based std::set/unordered_set (one heap node per draw).
+  const VkDeviceSize detile_alignment =
+      std::max<VkDeviceSize>(16, vulkan_device->properties().minStorageBufferOffsetAlignment);
   auto& pending_texture_generations = capacity_texture_set_;
   pending_texture_generations.Clear();
   capacity_vertex_set_.Clear();
@@ -19298,8 +19474,11 @@ bool Gta4NativeGraphicsSystem::EnsureFrameUploadCapacityFast(
         native_texture_images_.contains(texture->generation)) {
       return;
     }
-    add_allocation(VkDeviceSize(texture->payload.size()), 16);
-    if (!texture->detile_jobs.empty()) add_allocation(VkDeviceSize(texture->converted_payload_size), 16);
+    const VkDeviceSize alignment = texture->detile_jobs.empty() ? VkDeviceSize(16) : detile_alignment;
+    add_allocation(VkDeviceSize(texture->payload.size()), alignment);
+    if (!texture->detile_jobs.empty()) {
+      add_allocation(VkDeviceSize(texture->converted_payload_size), alignment);
+    }
   };
   add_texture(present_source);
 
@@ -20161,9 +20340,13 @@ Gta4NativeGraphicsSystem::NativeTextureImage* Gta4NativeGraphicsSystem::GetOrCre
     if (!texture->detile_jobs.empty()) {
       // Raw guest bytes in, converted texels out (at the offsets the copies
       // below use), on the GPU.
+      const VkDeviceSize detile_alignment =
+          std::max<VkDeviceSize>(16, vulkan_device->properties().minStorageBufferOffsetAlignment);
       NativeUploadAllocation raw;
-      if (!AllocateUpload(texture->payload.size(), 16, raw, NativeUploadKind::kTexture) ||
-          !AllocateUpload(texture->converted_payload_size, 16, upload, NativeUploadKind::kTexture)) {
+      if (!AllocateUpload(texture->payload.size(), detile_alignment, raw,
+                          NativeUploadKind::kTexture) ||
+          !AllocateUpload(texture->converted_payload_size, detile_alignment, upload,
+                          NativeUploadKind::kTexture)) {
         DestroyNativeTextureImage(*image);
         return reject("upload-allocation");
       }
@@ -40652,6 +40835,9 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
               memory::ResourceKind::kCommandPool, memory::LifecycleAction::kPoolReset,
               memory::LifecycleReason::kFrameReuse, 1, 0, 0, 0, 0, 0, submitted_frame);
         }
+        if (!ResetTextureDetileDescriptorPools()) {
+          return false;
+        }
 
         VkCommandBufferBeginInfo begin_info{};
         begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -41524,6 +41710,24 @@ void Gta4NativeGraphicsSystem::DestroyNativeRendererObjects() {
     dfn.vkDestroyPipelineLayout(device, texture_detile_pipeline_layout_, nullptr);
     texture_detile_pipeline_layout_ = VK_NULL_HANDLE;
   }
+  if (texture_detile_descriptor_set_layout_) {
+    dfn.vkDestroyDescriptorSetLayout(device, texture_detile_descriptor_set_layout_, nullptr);
+    texture_detile_descriptor_set_layout_ = VK_NULL_HANDLE;
+  }
+  for (VkDescriptorPool pool : texture_detile_descriptor_pools_) {
+    if (pool) {
+      dfn.vkDestroyDescriptorPool(device, pool, nullptr);
+    }
+  }
+  texture_detile_descriptor_pools_.clear();
+  texture_detile_descriptor_pool_index_ = 0;
+  for (VkDescriptorPool pool : secondary_texture_detile_descriptor_pools_) {
+    if (pool) {
+      dfn.vkDestroyDescriptorPool(device, pool, nullptr);
+    }
+  }
+  secondary_texture_detile_descriptor_pools_.clear();
+  secondary_texture_detile_descriptor_pool_index_ = 0;
   if (pipeline_layout_) {
     profile::CpuCall(profile::CpuOp::kDriverDestruction, [&] { return dfn.vkDestroyPipelineLayout(device, pipeline_layout_, nullptr); });
   }
