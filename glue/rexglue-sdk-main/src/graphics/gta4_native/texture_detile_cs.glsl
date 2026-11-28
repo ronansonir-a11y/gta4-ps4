@@ -1,36 +1,39 @@
 #version 450
-#extension GL_EXT_buffer_reference : require
-#extension GL_EXT_buffer_reference_uvec2 : require
 
 // GPU form of the texture capture's block copy (CaptureTextureResourceUncached:
 // GetTiledOffset2D/3D or linear addressing, then CopySwapBlock): one
 // invocation per destination block of one subresource. The source is the
-// subresource's raw guest bytes; the destination is laid out exactly like the
-// CPU path's payload, so the image copies that follow are unchanged. Blocks of
-// 4, 8 or 16 bytes only (the CPU path keeps the others).
+// texture's raw guest bytes bound as a storage buffer (Format::MUBUF V# on
+// AMD GCN/Orbis, avoiding GFX7 FLAT addressing through kernel-privileged
+// SH_MEM_BASES); the destination is laid out exactly like the CPU path's
+// payload, so the image copies that follow are unchanged. Blocks of 4, 8 or
+// 16 bytes only (the CPU path keeps the others).
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SourceWords {
+layout(set = 0, binding = 0, std430) readonly buffer SourceWords {
   uint words[];
-};
-layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer DestinationWords {
+} source_buffer;
+
+layout(set = 0, binding = 1, std430) writeonly buffer DestinationWords {
   uint words[];
-};
+} destination_buffer;
 
 layout(push_constant) uniform DetileJob {
-  uvec2 source;             // raw subresource bytes (device address)
-  uvec2 destination;        // converted subresource bytes (device address)
-  uint block_width;         // blocks per row to write
-  uint block_height;        // rows to write
-  uint depth;               // slices (3D), else 1
-  uint pitch_h;             // guest pitch in blocks
-  uint pitch_v;             // guest vertical pitch in blocks
-  uint flags;               // bit 0 tiled, bit 1 3D, bits 4-5 endian, bits 8-12 log2(block bytes)
-  uint packed_x;            // packed-mip block offset in the guest tile
+  uint source_word_offset;       // subresource start in SourceWords (raw_offset >> 2)
+  uint source_word_count;        // subresource size in 32-bit words (raw_size >> 2)
+  uint destination_word_offset;  // subresource start in DestinationWords (destination_offset >> 2)
+  uint destination_word_count;   // subresource size in 32-bit words (destination_size >> 2)
+  uint block_width;              // blocks per row to write
+  uint block_height;             // rows to write
+  uint depth;                    // slices (3D), else 1
+  uint pitch_h;                  // guest pitch in blocks
+  uint pitch_v;                  // guest vertical pitch in blocks
+  uint flags;                    // bit 0 tiled, bit 1 3D, bits 4-5 endian, bits 8-12 log2(block bytes)
+  uint packed_x;                 // packed-mip block offset in the guest tile
   uint packed_y;
-  uint destination_pitch;   // host row pitch in blocks
-  uint destination_slice;   // host slice size in blocks
+  uint destination_pitch;        // host row pitch in blocks
+  uint destination_slice;        // host slice size in blocks
 } job;
 
 // texture_util::GetTiledOffset2D.
@@ -79,6 +82,7 @@ void main() {
   uvec3 id = gl_GlobalInvocationID;
   if (id.x >= job.block_width || id.y >= job.block_height || id.z >= job.depth) return;
   int log2_bytes = int((job.flags >> 8) & 31u);
+  if (log2_bytes < 2 || log2_bytes > 4) return;
   int sx = int(job.packed_x + id.x);
   int sy = int(job.packed_y + id.y);
   int sz = int(id.z);
@@ -90,15 +94,17 @@ void main() {
   } else {
     source_offset = int(((id.z * job.pitch_v + uint(sy)) * job.pitch_h + uint(sx)) << log2_bytes);
   }
+  if (source_offset < 0) return;
   uint destination_offset =
       (id.z * job.destination_slice + id.y * job.destination_pitch + id.x) << uint(log2_bytes);
   uint endian = (job.flags >> 4) & 3u;
-  uint word_count = (1u << uint(log2_bytes)) >> 2;
-  SourceWords source = SourceWords(job.source);
-  DestinationWords destination = DestinationWords(job.destination);
+  uint word_count = 1u << uint(log2_bytes - 2);
   uint s = uint(source_offset) >> 2;
   uint d = destination_offset >> 2;
+  if (s + word_count > job.source_word_count || d + word_count > job.destination_word_count) return;
+  uint src_base = job.source_word_offset + s;
+  uint dst_base = job.destination_word_offset + d;
   for (uint i = 0u; i < word_count; ++i) {
-    destination.words[d + i] = Swap(source.words[s + i], endian);
+    destination_buffer.words[dst_base + i] = Swap(source_buffer.words[src_base + i], endian);
   }
 }

@@ -403,7 +403,9 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
     // destination_offset (the offsets mip_levels describe).
     struct DetileJob {
       size_t raw_offset = 0;
+      size_t raw_size = 0;
       size_t destination_offset = 0;
+      size_t destination_size = 0;
       uint32_t block_width = 0;
       uint32_t block_height = 0;
       uint32_t depth = 1;
@@ -1856,6 +1858,8 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   std::optional<NativeCommand> deferred_frontbuffer_resolve_;
   bool CreateResolveConversionObjects();
   bool CreateTextureDetileObjects();
+  bool ResetTextureDetileDescriptorPools();
+  bool AllocateTextureDetileDescriptorSet(VkDescriptorSet& set);
   // Converts a detile-job texture's raw bytes (raw) into converted, ahead of
   // the image copies that read converted.
   bool RecordTextureDetile(VkCommandBuffer command_buffer,
@@ -2951,8 +2955,13 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   VkDescriptorSetLayout resolve_conversion_descriptor_set_layout_ = VK_NULL_HANDLE;
   VkSampler packed_depth_stencil_sampler_ = VK_NULL_HANDLE;
   VkPipelineLayout resolve_conversion_pipeline_layout_ = VK_NULL_HANDLE;
+  VkDescriptorSetLayout texture_detile_descriptor_set_layout_ = VK_NULL_HANDLE;
   VkPipelineLayout texture_detile_pipeline_layout_ = VK_NULL_HANDLE;
   VkPipeline texture_detile_pipeline_ = VK_NULL_HANDLE;
+  std::vector<VkDescriptorPool> texture_detile_descriptor_pools_;
+  std::vector<VkDescriptorPool> secondary_texture_detile_descriptor_pools_;
+  size_t texture_detile_descriptor_pool_index_ = 0;
+  size_t secondary_texture_detile_descriptor_pool_index_ = 0;
   // Set once the detile pipeline exists; read by texture capture threads.
   std::atomic<bool> texture_detile_available_{false};
   struct PendingDetileValidation {
