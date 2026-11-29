@@ -33,6 +33,7 @@ set(GTA4_APP_SOURCES
     src/gta4_motion_vehicle_hooks.cpp
     src/gta4_audio_lifetime_trace.cpp
     src/gta4_audio_ramped_mix.cpp
+    src/gta4_audio_dsp_hooks.cpp
     src/gta4_lzx_hooks.cpp
     src/gta4_multiplayer_64_hooks.cpp
     src/gta4_online_hooks.cpp
@@ -460,6 +461,14 @@ elseif(PS4)
     )
     set_property(SOURCE generated/gta4_register.cpp APPEND PROPERTY COMPILE_OPTIONS
         "$<$<CONFIG:Release,RelWithDebInfo>:-O0>")
+    # The recompiled game's own files: mfmsr/mtmsrd without a hardware fence
+    # (generated/gta4_init.h), matching PS5 x86-64 TSO memory ordering.
+    set(GTA4_PS4_GUEST_SOURCES ${GENERATED_SOURCES})
+    list(FILTER GTA4_PS4_GUEST_SOURCES INCLUDE REGEX "gta4_recomp\\.[0-9]+\\.cpp$")
+    set_property(SOURCE ${GTA4_PS4_GUEST_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS REX_PS5_GUEST_CODE=1)
+    set_property(SOURCE src/gta4_audio_ramped_mix.cpp src/gta4_audio_dsp_hooks.cpp
+        APPEND PROPERTY COMPILE_OPTIONS
+        "$<$<CXX_COMPILER_ID:Clang,AppleClang>:-ffp-model=precise;-ffp-contract=off>")
     target_include_directories(gta4 PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/generated
@@ -473,8 +482,10 @@ elseif(PS4)
         "${CMAKE_CURRENT_SOURCE_DIR}/../src")
     set_source_files_properties(src/gta4_sony_feedback.cpp src/gta4_sony_event_hooks.cpp
         PROPERTIES COMPILE_DEFINITIONS GTA4_SONY_PRIMARY_PLAYER_ALIAS)
+    # Note: PS4 Jaguar (btver2) has no hardware FMA3, so REX_FUSED_VMADDFP is
+    # intentionally omitted here to emit native SSE mulps+addps instead of
+    # SIMDe's 4-lane scalar fallback under -ffp-model=strict.
     target_compile_definitions(gta4 PRIVATE
-        REX_FUSED_VMADDFP=1
         GTA4_RECOMP_ASSET_XEX="/app0/assets/default_v8.xex"
         GTA4_BUTTON_PROMPT_ASSET_ROOT="/app0/Resources/button_prompts"
         GTA4_RPF_AES_KEY_SOURCE="/app0/Resources/aes_key.bin"

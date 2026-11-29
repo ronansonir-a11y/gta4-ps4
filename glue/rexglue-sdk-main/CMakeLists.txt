@@ -190,7 +190,7 @@ elseif(UNIX AND NOT APPLE)
         # [ps5 port] PS5 homebrew: FreeBSD-based, shares the POSIX paths.
         set(REX_PLATFORM "ps5-amd64")
         add_compile_definitions(REX_PLATFORM_PS5=1)
-        add_compile_options("SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/rex/ps5_compat.h")
+        add_compile_options($<$<NOT:$<COMPILE_LANGUAGE:ASM_NASM>>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/rex/ps5_compat.h>)
     endif()
 elseif(APPLE)
     if(REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")

@@ -55,6 +55,8 @@ sources=(
   libavcodec/x86/fft.asm
   libavcodec/x86/idctdsp.asm
   libavcodec/x86/imdct36.asm
+  libavcodec/x86/simple_idct10.asm
+  libavcodec/x86/simple_idct.asm
 )
 for source in "${sources[@]}"; do
   object_name="${source//\//_}.o"
@@ -65,3 +67,41 @@ for source in "${sources[@]}"; do
     -o "$output_dir/$object_name" "$ffmpeg/$source"
 done
 echo "Assembled ${#sources[@]} FFmpeg objects into $output_dir"
+
+if command -v cc >/dev/null && command -v nm >/dev/null; then
+  init_sources=(
+    libavutil/x86/cpu.c
+    libavutil/x86/fixed_dsp_init.c
+    libavutil/x86/float_dsp_init.c
+    libavutil/x86/imgutils_init.c
+    libavutil/x86/lls_init.c
+    libavcodec/x86/constants.c
+    libavcodec/x86/dct_init.c
+    libavcodec/x86/fdct.c
+    libavcodec/x86/fdctdsp_init.c
+    libavcodec/x86/fft_init.c
+    libavcodec/x86/idctdsp_init.c
+    libavcodec/x86/mpegaudiodsp.c
+  )
+  for csrc in "${init_sources[@]}"; do
+    cobj="${csrc//\//_}.o"
+    cc -c -O2 -march=btver2 -mno-avx -fPIC -fvisibility=hidden \
+      -DHAVE_AV_CONFIG_H -DREX_PLATFORM_PS4=1 -D__ORBIS__=1 -D_USE_MATH_DEFINES \
+      -I"$repo/glue/rexglue-sdk-main/thirdparty/ffmpeg-overlay" -I"$ffmpeg" \
+      -I"$ffmpeg/compat/atomics/gcc" \
+      -o "$output_dir/$cobj" "$ffmpeg/$csrc"
+  done
+  defined_syms="$(nm --defined-only "$output_dir"/*.o | awk '{print $NF}' | sort -u)"
+  missing=0
+  while IFS= read -r sym; do
+    [[ -z "$sym" ]] && continue
+    # ff_cos_* and ff_mdct_win_float tables live in portable libavcodec/*.c rather than x86/
+    [[ "$sym" == ff_cos_* || "$sym" == ff_mdct_win_float ]] && continue
+    if ! grep -qxF "$sym" <<<"$defined_syms"; then
+      echo "Missing FFmpeg x86 symbol referenced by init dispatchers: $sym" >&2
+      missing=1
+    fi
+  done < <(nm -u "$output_dir"/*.o | awk '{print $NF}' | grep '^ff_' | sort -u)
+  [[ "$missing" -eq 0 ]] || exit 1
+  echo "Verified x86 init dispatchers resolve all NASM ff_* symbols under -D__ORBIS__=1"
+fi

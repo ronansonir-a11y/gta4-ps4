@@ -1,16 +1,16 @@
 diff --git a/config.h b/config.h
-index b6a504a..a3fc5fb 100644
+index b6a504a..5fd1f22 100644
 --- a/config.h
 +++ b/config.h
-@@ -16,6 +16,8 @@
+@@ -10,6 +10,8 @@
  #else
- #include "config_linux_x86_64.h"
+ #include "config_macos_x86_64.h"
  #endif
 +#elif defined(__PROSPERO__) || defined(__ORBIS__)  // [PS5/PS4 ports]
 +#include "config_ps5_x86_64.h"
- #elif defined(__ANDROID__)
+ #elif defined(__gnu_linux__)
  #if defined(__aarch64__)
- #include "config_android_aarch64.h"
+ #include "config_linux_aarch64.h"
 diff --git a/config_ps5_x86_64.h b/config_ps5_x86_64.h
 new file mode 100644
 index 0000000..2dbb5d3
@@ -131,7 +131,7 @@ index 0000000..2dbb5d3
 +#define HAVE_MMXEXT_EXTERNAL 0
 +#define HAVE_SSE_EXTERNAL 1
 +#define HAVE_SSE2_EXTERNAL 1
-+#define HAVE_SSE3_EXTERNAL 0
++#define HAVE_SSE3_EXTERNAL 1
 +#define HAVE_SSE4_EXTERNAL 1
 +#define HAVE_SSE42_EXTERNAL 1
 +#define HAVE_SSSE3_EXTERNAL 1

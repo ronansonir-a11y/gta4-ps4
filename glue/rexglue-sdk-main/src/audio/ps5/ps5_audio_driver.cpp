@@ -104,8 +104,7 @@ void Ps5AudioDriver::SubmitFrame(uint32_t frame_ptr) {
 // game frame when there is one (then the game may submit another: release
 // the semaphore), else silence.
 void Ps5AudioDriver::OutputThread() {
-  float stereo[kChannelSamples * 2];
-  int16_t pcm[kChannelSamples * 2];
+  alignas(16) int16_t pcm[kChannelSamples * 2];
   // Gaps: the game's sound not there in time (silence played instead), while
   // it isn't paused. Logged every 10 s there were any (a shorter queue,
   // ps5_audio_frames, leaves less room for the game's threads to be late).
@@ -153,11 +152,7 @@ void Ps5AudioDriver::OutputThread() {
       gaps = silent = played = 0;
     }
     if (frame && !REXCVAR_GET(audio_mute)) {
-      conversion::sequential_6_BE_to_interleaved_2_LE(stereo, frame, kChannelSamples);
-      for (uint32_t i = 0; i < kChannelSamples * 2; ++i) {
-        float s = std::clamp(stereo[i], -1.0f, 1.0f);
-        pcm[i] = int16_t(s * 32767.0f);
-      }
+      conversion::sequential_6_BE_to_interleaved_2_s16_LE(pcm, frame, kChannelSamples);
     } else {
       std::memset(pcm, 0, sizeof(pcm));
     }

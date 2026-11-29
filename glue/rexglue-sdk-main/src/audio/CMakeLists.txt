@@ -38,6 +38,13 @@ target_link_libraries(rexaudio
     PRIVATE libavcodec libavutil
 )
 
+# Allow Clang to auto-vectorize host audio conversion/mixing loops while
+# keeping deterministic non-contracted IEEE-754 operations.
+target_compile_options(rexaudio PRIVATE
+    $<$<CXX_COMPILER_ID:Clang,AppleClang>:-ffp-model=precise>
+    $<$<CXX_COMPILER_ID:Clang,AppleClang>:-ffp-contract=off>
+)
+
 if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
     target_link_libraries(rexaudio PUBLIC
         "-framework AudioToolbox"

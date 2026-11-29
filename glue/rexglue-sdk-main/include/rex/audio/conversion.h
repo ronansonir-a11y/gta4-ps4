@@ -77,14 +77,57 @@ inline void sequential_6_BE_to_interleaved_2_LE(float* output, const float* inpu
     bl = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_castps_si128(bl), byte_swap_shuffle));
     br = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_castps_si128(br), byte_swap_shuffle));
 
+    __m128 fc_scaled = _mm_mul_ps(fc, center_gain);
     __m128 left = _mm_add_ps(
-        _mm_add_ps(_mm_mul_ps(fl, front_gain), _mm_mul_ps(fc, center_gain)),
+        _mm_add_ps(_mm_mul_ps(fl, front_gain), fc_scaled),
         _mm_mul_ps(bl, surround_gain));
     __m128 right = _mm_add_ps(
-        _mm_add_ps(_mm_mul_ps(fr, front_gain), _mm_mul_ps(fc, center_gain)),
+        _mm_add_ps(_mm_mul_ps(fr, front_gain), fc_scaled),
         _mm_mul_ps(br, surround_gain));
     _mm_storeu_ps(&output[sample * 2], _mm_unpacklo_ps(left, right));
     _mm_storeu_ps(&output[(sample + 2) * 2], _mm_unpackhi_ps(left, right));
+  }
+}
+
+inline void sequential_6_BE_to_interleaved_2_s16_LE(int16_t* output, const float* input,
+                                                    size_t ch_sample_count) {
+  assert_true(ch_sample_count % 4 == 0);
+
+  const __m128i byte_swap_shuffle =
+      _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+  const __m128 front_gain = _mm_set1_ps(kStereoFrontGain);
+  const __m128 center_gain = _mm_set1_ps(kStereoCenterGain);
+  const __m128 surround_gain = _mm_set1_ps(kStereoSurroundGain);
+  const __m128 neg_one = _mm_set1_ps(-1.0f);
+  const __m128 pos_one = _mm_set1_ps(1.0f);
+  const __m128 pcm_scale = _mm_set1_ps(32767.0f);
+
+  for (size_t sample = 0; sample < ch_sample_count; sample += 4) {
+    __m128 fl = _mm_loadu_ps(&input[0 * ch_sample_count + sample]);
+    __m128 fr = _mm_loadu_ps(&input[1 * ch_sample_count + sample]);
+    __m128 fc = _mm_loadu_ps(&input[2 * ch_sample_count + sample]);
+    __m128 bl = _mm_loadu_ps(&input[4 * ch_sample_count + sample]);
+    __m128 br = _mm_loadu_ps(&input[5 * ch_sample_count + sample]);
+
+    fl = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_castps_si128(fl), byte_swap_shuffle));
+    fr = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_castps_si128(fr), byte_swap_shuffle));
+    fc = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_castps_si128(fc), byte_swap_shuffle));
+    bl = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_castps_si128(bl), byte_swap_shuffle));
+    br = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_castps_si128(br), byte_swap_shuffle));
+
+    __m128 fc_scaled = _mm_mul_ps(fc, center_gain);
+    __m128 left = _mm_add_ps(
+        _mm_add_ps(_mm_mul_ps(fl, front_gain), fc_scaled),
+        _mm_mul_ps(bl, surround_gain));
+    __m128 right = _mm_add_ps(
+        _mm_add_ps(_mm_mul_ps(fr, front_gain), fc_scaled),
+        _mm_mul_ps(br, surround_gain));
+
+    __m128 pair0 = _mm_min_ps(_mm_max_ps(_mm_unpacklo_ps(left, right), neg_one), pos_one);
+    __m128 pair1 = _mm_min_ps(_mm_max_ps(_mm_unpackhi_ps(left, right), neg_one), pos_one);
+    __m128i i0 = _mm_cvttps_epi32(_mm_mul_ps(pair0, pcm_scale));
+    __m128i i1 = _mm_cvttps_epi32(_mm_mul_ps(pair1, pcm_scale));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(&output[sample * 2]), _mm_packs_epi32(i0, i1));
   }
 }
 #elif REX_ARCH_ARM64
@@ -127,6 +170,38 @@ inline void sequential_6_BE_to_interleaved_2_LE(float* output, const float* inpu
     vst2q_f32(&output[sample * 2], stereo);
   }
 }
+
+inline void sequential_6_BE_to_interleaved_2_s16_LE(int16_t* output, const float* input,
+                                                    size_t ch_sample_count) {
+  assert_true(ch_sample_count % 4 == 0);
+  const float32x4_t front_gain = vdupq_n_f32(kStereoFrontGain);
+  const float32x4_t center_gain = vdupq_n_f32(kStereoCenterGain);
+  const float32x4_t surround_gain = vdupq_n_f32(kStereoSurroundGain);
+  const float32x4_t neg_one = vdupq_n_f32(-1.0f);
+  const float32x4_t pos_one = vdupq_n_f32(1.0f);
+  const float32x4_t pcm_scale = vdupq_n_f32(32767.0f);
+  for (size_t sample = 0; sample < ch_sample_count; sample += 4) {
+    const float32x4_t fl = load_4_BE_float(&input[0 * ch_sample_count + sample]);
+    const float32x4_t fr = load_4_BE_float(&input[1 * ch_sample_count + sample]);
+    const float32x4_t fc = load_4_BE_float(&input[2 * ch_sample_count + sample]);
+    const float32x4_t bl = load_4_BE_float(&input[4 * ch_sample_count + sample]);
+    const float32x4_t br = load_4_BE_float(&input[5 * ch_sample_count + sample]);
+    const float32x4_t fc_scaled = vmulq_f32(fc, center_gain);
+    const float32x4_t left = vminq_f32(
+        vmaxq_f32(vaddq_f32(vaddq_f32(vmulq_f32(fl, front_gain), fc_scaled),
+                            vmulq_f32(bl, surround_gain)),
+                  neg_one),
+        pos_one);
+    const float32x4_t right = vminq_f32(
+        vmaxq_f32(vaddq_f32(vaddq_f32(vmulq_f32(fr, front_gain), fc_scaled),
+                            vmulq_f32(br, surround_gain)),
+                  neg_one),
+        pos_one);
+    const int16x4x2_t pcm{{vqmovn_s32(vcvtq_s32_f32(vmulq_f32(left, pcm_scale))),
+                           vqmovn_s32(vcvtq_s32_f32(vmulq_f32(right, pcm_scale)))}};
+    vst2_s16(&output[sample * 2], pcm);
+  }
+}
 #else
 inline void sequential_6_BE_to_interleaved_6_LE(float* output, const float* input,
                                                 size_t ch_sample_count) {
@@ -151,6 +226,23 @@ inline void sequential_6_BE_to_interleaved_2_LE(float* output, const float* inpu
         fl * kStereoFrontGain + fc * kStereoCenterGain + bl * kStereoSurroundGain;
     output[sample * 2 + 1] =
         fr * kStereoFrontGain + fc * kStereoCenterGain + br * kStereoSurroundGain;
+  }
+}
+
+inline void sequential_6_BE_to_interleaved_2_s16_LE(int16_t* output, const float* input,
+                                                    size_t ch_sample_count) {
+  for (size_t sample = 0; sample < ch_sample_count; sample++) {
+    float fl = rex::byte_swap(input[0 * ch_sample_count + sample]);
+    float fr = rex::byte_swap(input[1 * ch_sample_count + sample]);
+    float fc = rex::byte_swap(input[2 * ch_sample_count + sample]);
+    float bl = rex::byte_swap(input[4 * ch_sample_count + sample]);
+    float br = rex::byte_swap(input[5 * ch_sample_count + sample]);
+    float left = fl * kStereoFrontGain + fc * kStereoCenterGain + bl * kStereoSurroundGain;
+    float right = fr * kStereoFrontGain + fc * kStereoCenterGain + br * kStereoSurroundGain;
+    left = left < -1.0f ? -1.0f : (left > 1.0f ? 1.0f : left);
+    right = right < -1.0f ? -1.0f : (right > 1.0f ? 1.0f : right);
+    output[sample * 2] = static_cast<int16_t>(left * 32767.0f);
+    output[sample * 2 + 1] = static_cast<int16_t>(right * 32767.0f);
   }
 }
 #endif
