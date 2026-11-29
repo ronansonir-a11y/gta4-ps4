@@ -865,12 +865,17 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
     return;
   }
 
-  xma_frame_.fill(0);
+  // Zero only the partial leading byte, the partial trailing byte, and FFmpeg's
+  // required bitstream overread padding instead of clearing all 4,161 bytes.
+  xma_frame_[1] = 0;
+  const size_t tail_zero_start = 1 + (packet_info.current_frame_size_ >> 3);
+  const size_t tail_zero_count =
+      std::min<size_t>(2 + AV_INPUT_BUFFER_PADDING_SIZE,
+                       xma_frame_.size() - std::min(tail_zero_start, xma_frame_.size()));
+  std::memset(xma_frame_.data() + tail_zero_start, 0, tail_zero_count);
 
   const uint32_t padding_start =
       static_cast<uint8_t>(stream.Copy(xma_frame_.data() + 1, packet_info.current_frame_size_));
-
-  raw_frame_.fill(0);
 
   const uint64_t handoff_decode_start=handoff::Enabled()?handoff::Clock():0;
   if (PrepareDecoder(data->sample_rate, bool(data->is_stereo)) < 0) {

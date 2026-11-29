@@ -124,8 +124,11 @@ extern PPCFuncMapping PPCFuncMappings[];
 
 // vmaddfp (a*b + c) and vnmsubfp (-(a*b - c)). The console's VMX fuses them
 // (one rounding); the default keeps the historical two-rounding form. Define
-// REX_FUSED_VMADDFP for the fused form (fmla on AArch64).
-#if defined(REX_FUSED_VMADDFP)
+// REX_FUSED_VMADDFP for the fused form when hardware vector FMA is available
+// (FMA3 on x86-64, fmla on AArch64); without hardware FMA (e.g. PS4 Jaguar
+// btver2), SIMDe's fmadd_ps falls back to a 4-lane scalar loop blocked from
+// SLP vectorization by -ffp-model=strict, so emit native mulps+addps directly.
+#if defined(REX_FUSED_VMADDFP) && (defined(__FMA__) || defined(__aarch64__) || defined(_M_ARM64))
 #include <simde/x86/fma.h>
 #define REX_VMADDFP(a, b, c) simde_mm_fmadd_ps((a), (b), (c))
 #if defined(__FMA__)
@@ -450,7 +453,7 @@ inline void ppc_trap(PPCContext& ctx, u8* base, u16 trap_type) {
     rex::thread::global_critical_region::mutex().unlock();                                 \
   } while (0)
 
-#if defined(__PROSPERO__) && defined(REX_PS5_GUEST_CODE)
+#if (defined(__PROSPERO__) || defined(__ORBIS__)) && defined(REX_PS5_GUEST_CODE)
 // [ps5 port] mfmsr and mtmsrd are the only instructions recompiled with a
 // std::atomic_thread_fence, and each sits next to this thread's own lock depth
 // or the global lock's locked compare-exchange (or the guest's stwcx. one),
