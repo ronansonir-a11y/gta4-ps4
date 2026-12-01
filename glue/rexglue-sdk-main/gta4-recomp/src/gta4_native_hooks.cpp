@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -445,15 +446,29 @@ uint32_t IdentifyVectorFontOwner(uint8_t* base, uint32_t owner) {
   return 0;
 }
 
+std::atomic<uint32_t> g_vector_font_bindings_active{0};
+
 // [ps5 port] Each thread-local access is a call on the PS5 (also again after
 // the wrapped call), and this runs for every texture the game binds: the
 // addresses are kept, and the owner and outer stage, read only while a font
-// id is set, are left alone by a binding that is not a font's.
+// id is set, are left alone by a binding that is not a font's. When no font
+// binding is active on any thread and logical_font_id == 0, skip the TLS
+// lookup completely.
 class ScopedVectorFontBinding final {
  public:
-  ScopedVectorFontBinding(uint32_t logical_font_id, uint32_t owner, uint32_t outer_stage)
-      : id_(&g_vector_font_id), previous_id_(*id_) {
+  ScopedVectorFontBinding(uint32_t logical_font_id, uint32_t owner, uint32_t outer_stage) {
+    if (!logical_font_id &&
+        g_vector_font_bindings_active.load(std::memory_order_relaxed) == 0) {
+      return;
+    }
+    id_ = &g_vector_font_id;
+    previous_id_ = *id_;
     *id_ = logical_font_id;
+    if (logical_font_id && !previous_id_) {
+      g_vector_font_bindings_active.fetch_add(1, std::memory_order_relaxed);
+    } else if (!logical_font_id && previous_id_) {
+      g_vector_font_bindings_active.fetch_sub(1, std::memory_order_relaxed);
+    }
     if (logical_font_id) {
       owner_ = &g_vector_font_owner;
       outer_stage_ = &g_vector_font_outer_stage;
@@ -463,7 +478,17 @@ class ScopedVectorFontBinding final {
   }
 
   ~ScopedVectorFontBinding() {
-    *id_ = previous_id_;
+    uint32_t* const id = id_;
+    if (!id) {
+      return;
+    }
+    const uint32_t current_id = *id;
+    *id = previous_id_;
+    if (current_id && !previous_id_) {
+      g_vector_font_bindings_active.fetch_sub(1, std::memory_order_relaxed);
+    } else if (!current_id && previous_id_) {
+      g_vector_font_bindings_active.fetch_add(1, std::memory_order_relaxed);
+    }
     if (owner_) {
       *owner_ = previous_owner_;
       *outer_stage_ = previous_outer_stage_;
@@ -472,8 +497,8 @@ class ScopedVectorFontBinding final {
 
  private:
   // Volatile, or the compiler works the address out again after the call.
-  uint32_t* volatile id_;
-  uint32_t previous_id_;
+  uint32_t* volatile id_ = nullptr;
+  uint32_t previous_id_ = 0;
   uint32_t* owner_ = nullptr;
   uint32_t* outer_stage_ = nullptr;
   uint32_t previous_owner_ = 0;
@@ -535,6 +560,8 @@ std::unordered_map<uint32_t, bool> g_logged_vertex_declarations;
 // [ps5 port] Declarations already registered with the renderer, by address:
 // the hash of what was registered (under the mutex above).
 std::unordered_map<uint32_t, uint64_t> g_registered_vertex_declarations;
+std::atomic<uint64_t> g_vdecl_registration_epoch{1};
+std::atomic<uint64_t> g_hook_state_epoch{1};
 
 struct NativeShaderBindingDiagnosticState {
   uint32_t vertex_shader = 0;
@@ -3464,6 +3491,292 @@ bool CaptureNativeCommand(const Command& command) {
   return true;
 }
 
+inline bool PlainNativeCommandSubmissionActive() {
+  static const bool kAnyEnvTraceEnabled =
+      FireTraceConfig().enabled || TvTraceConfig().enabled || PhoneTraceConfig().enabled;
+  return !kAnyEnvTraceEnabled && !gta4::gpu_pass::MarkersRequested();
+}
+
+constexpr bool BumpsHookStateEpoch(CommandType type) {
+  switch (type) {
+    case CommandType::kDeviceCreated:
+    case CommandType::kDeviceDestroyed:
+    case CommandType::kRegisterShader:
+    case CommandType::kRegisterVertexDeclaration:
+    case CommandType::kResourceUnlock:
+    case CommandType::kTextureLock:
+    case CommandType::kReleaseResource:
+    case CommandType::kRegisterVirtualResource:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Per-thread state deduplicator and packer for the eight pure pipeline-state
+// commands handled by Gta4NativeGraphicsSystem::CoalesceStateCommand. Shadow
+// slots are guarded by a single 64-bit valid_mask and invalidated in O(1) on
+// device change or resource/shader lifecycle epoch transitions.
+struct NativeHookStateBatcher {
+  static constexpr size_t kSlotPixelShader = 0;
+  static constexpr size_t kSlotVertexShader = 1;
+  static constexpr size_t kSlotVertexDeclaration = 2;
+  static constexpr size_t kSlotTextureBase = 3;
+  static constexpr size_t kSlotDepthStencil = kSlotTextureBase + kTextureStageCount;  // 29
+  static constexpr size_t kSlotRenderTargetBase = kSlotDepthStencil + 1;              // 30
+  static constexpr size_t kSlotVertexStreamBase =
+      kSlotRenderTargetBase + kRenderTargetCount;                                     // 34
+  static constexpr size_t kSlotIndexBuffer =
+      kSlotVertexStreamBase + kVertexStreamCount;                                     // 50
+  static constexpr size_t kSlotCount = kSlotIndexBuffer + 1;                          // 51
+  static_assert(kSlotCount <= 64);
+
+  static constexpr size_t kBufferCapacity = 2048;
+
+  uint64_t epoch = 0;
+  uint32_t device = 0;
+  uint32_t used = sizeof(CommandBatchHeader);
+  uint32_t command_count = 0;
+  uint64_t valid_mask = 0;
+  uint64_t pending_mask = 0;
+  std::array<uint16_t, kSlotCount> pending_offsets{};
+
+  SetShaderCommand pixel_shader{};
+  SetShaderCommand vertex_shader{};
+  SetVertexDeclarationCommand vertex_declaration{};
+  std::array<SetTextureCommand, kTextureStageCount> textures{};
+  SetDepthStencilCommand depth_stencil{};
+  std::array<SetRenderTargetCommand, kRenderTargetCount> render_targets{};
+  std::array<SetVertexStreamCommand, kVertexStreamCount> vertex_streams{};
+  SetIndexBufferCommand index_buffer{};
+  alignas(8) std::array<uint8_t, kBufferCapacity> buffer{};
+};
+
+constinit thread_local NativeHookStateBatcher g_native_state_batcher{};
+
+inline void InvalidateNativeStateBatchShadow(NativeHookStateBatcher& batcher) {
+  batcher.epoch = 0;
+  batcher.valid_mask = 0;
+  batcher.pending_mask = 0;
+}
+
+bool FlushNativeStateBatch(rex::system::IGraphicsSystem* graphics,
+                           NativeHookStateBatcher& batcher) {
+  if (batcher.command_count == 0) {
+    return true;
+  }
+  const uint32_t count = batcher.command_count;
+  const uint32_t total_bytes = batcher.used;
+  batcher.command_count = 0;
+  batcher.used = sizeof(CommandBatchHeader);
+  batcher.pending_mask = 0;
+  // Do not deduplicate against a shadow from a previous submission: another
+  // producer or a replay may have changed renderer state in the meantime.
+  batcher.valid_mask = 0;
+  if (!graphics) {
+    InvalidateNativeStateBatchShadow(batcher);
+    return false;
+  }
+  bool accepted = false;
+  if (count == 1) {
+    accepted = graphics->SubmitTitleCommand(
+        kTitleId, kTitleCommandAbi, batcher.buffer.data() + sizeof(CommandBatchHeader),
+        total_bytes - sizeof(CommandBatchHeader));
+  } else {
+    const CommandBatchHeader batch_header{{total_bytes, CommandType::kCommandBatch}, count};
+    std::memcpy(batcher.buffer.data(), &batch_header, sizeof(batch_header));
+    accepted = graphics->SubmitTitleCommand(kTitleId, kTitleCommandAbi, batcher.buffer.data(),
+                                            total_bytes);
+  }
+  if (!accepted) {
+    InvalidateNativeStateBatchShadow(batcher);
+  }
+  return accepted;
+}
+
+inline bool FlushCurrentThreadNativeStateBatch(rex::system::IGraphicsSystem* graphics) {
+  return FlushNativeStateBatch(graphics, g_native_state_batcher);
+}
+
+template <typename Cmd>
+bool CommitNativeStateSlot(rex::system::IGraphicsSystem* graphics, NativeHookStateBatcher& batcher,
+                           size_t slot, Cmd& shadow_slot, const Cmd& incoming,
+                           bool allow_overwrite = true) {
+  const uint64_t bit = uint64_t{1} << slot;
+  if ((batcher.valid_mask & bit) &&
+      std::memcmp(&shadow_slot, &incoming, sizeof(Cmd)) == 0) {
+    return true;
+  }
+  shadow_slot = incoming;
+  batcher.valid_mask |= bit;
+  if (allow_overwrite && (batcher.pending_mask & bit)) {
+    std::memcpy(batcher.buffer.data() + batcher.pending_offsets[slot], &incoming, sizeof(Cmd));
+    return true;
+  }
+  if (batcher.used + sizeof(Cmd) > NativeHookStateBatcher::kBufferCapacity) {
+    if (!FlushNativeStateBatch(graphics, batcher)) {
+      return false;
+    }
+    shadow_slot = incoming;
+    batcher.valid_mask |= bit;
+  }
+  batcher.pending_offsets[slot] = uint16_t(batcher.used);
+  batcher.pending_mask |= bit;
+  std::memcpy(batcher.buffer.data() + batcher.used, &incoming, sizeof(Cmd));
+  batcher.used += uint32_t(sizeof(Cmd));
+  ++batcher.command_count;
+  return true;
+}
+
+enum class StateBatchAttempt : uint8_t {
+  kNotBatchable,
+  kBuffered,
+  kFlushFailed,
+};
+
+StateBatchAttempt TryBufferNativeStateBytes(rex::system::IGraphicsSystem* graphics,
+                                            CommandType type, const void* bytes, size_t size) {
+  uint32_t cmd_device = 0;
+  switch (type) {
+    case CommandType::kSetPixelShader:
+    case CommandType::kSetVertexShader: {
+      if (size != sizeof(SetShaderCommand)) return StateBatchAttempt::kNotBatchable;
+      const auto* c = static_cast<const SetShaderCommand*>(bytes);
+      if (c->header.size != sizeof(SetShaderCommand) || !c->device) {
+        return StateBatchAttempt::kNotBatchable;
+      }
+      cmd_device = c->device;
+      break;
+    }
+    case CommandType::kSetVertexDeclaration: {
+      if (size != sizeof(SetVertexDeclarationCommand)) return StateBatchAttempt::kNotBatchable;
+      const auto* c = static_cast<const SetVertexDeclarationCommand*>(bytes);
+      if (c->header.size != sizeof(SetVertexDeclarationCommand) || !c->device) {
+        return StateBatchAttempt::kNotBatchable;
+      }
+      cmd_device = c->device;
+      break;
+    }
+    case CommandType::kSetTexture: {
+      if (size != sizeof(SetTextureCommand)) return StateBatchAttempt::kNotBatchable;
+      const auto* c = static_cast<const SetTextureCommand*>(bytes);
+      if (c->header.size != sizeof(SetTextureCommand) || !c->device ||
+          c->stage >= kTextureStageCount || c->vector_font_id > 3) {
+        return StateBatchAttempt::kNotBatchable;
+      }
+      cmd_device = c->device;
+      break;
+    }
+    case CommandType::kSetDepthStencil: {
+      if (size != sizeof(SetDepthStencilCommand)) return StateBatchAttempt::kNotBatchable;
+      const auto* c = static_cast<const SetDepthStencilCommand*>(bytes);
+      if (c->header.size != sizeof(SetDepthStencilCommand) || !c->device) {
+        return StateBatchAttempt::kNotBatchable;
+      }
+      cmd_device = c->device;
+      break;
+    }
+    case CommandType::kSetRenderTarget: {
+      if (size != sizeof(SetRenderTargetCommand)) return StateBatchAttempt::kNotBatchable;
+      const auto* c = static_cast<const SetRenderTargetCommand*>(bytes);
+      if (c->header.size != sizeof(SetRenderTargetCommand) || !c->device ||
+          c->index >= kRenderTargetCount) {
+        return StateBatchAttempt::kNotBatchable;
+      }
+      cmd_device = c->device;
+      break;
+    }
+    case CommandType::kSetVertexStream: {
+      if (size != sizeof(SetVertexStreamCommand)) return StateBatchAttempt::kNotBatchable;
+      const auto* c = static_cast<const SetVertexStreamCommand*>(bytes);
+      if (c->header.size != sizeof(SetVertexStreamCommand) || !c->device ||
+          c->stream >= kVertexStreamCount) {
+        return StateBatchAttempt::kNotBatchable;
+      }
+      cmd_device = c->device;
+      break;
+    }
+    case CommandType::kSetIndexBuffer: {
+      if (size != sizeof(SetIndexBufferCommand)) return StateBatchAttempt::kNotBatchable;
+      const auto* c = static_cast<const SetIndexBufferCommand*>(bytes);
+      if (c->header.size != sizeof(SetIndexBufferCommand) || !c->device) {
+        return StateBatchAttempt::kNotBatchable;
+      }
+      cmd_device = c->device;
+      break;
+    }
+    default:
+      return StateBatchAttempt::kNotBatchable;
+  }
+
+  NativeHookStateBatcher& batcher = g_native_state_batcher;
+  const uint64_t current_epoch = g_hook_state_epoch.load(std::memory_order_acquire);
+  if (batcher.epoch != current_epoch || batcher.device != cmd_device) {
+    if (!FlushNativeStateBatch(graphics, batcher)) {
+      return StateBatchAttempt::kFlushFailed;
+    }
+    batcher.epoch = current_epoch;
+    batcher.device = cmd_device;
+    batcher.valid_mask = 0;
+    batcher.pending_mask = 0;
+  }
+
+  bool ok = false;
+  switch (type) {
+    case CommandType::kSetPixelShader:
+      ok = CommitNativeStateSlot(graphics, batcher, NativeHookStateBatcher::kSlotPixelShader,
+                                 batcher.pixel_shader,
+                                 *static_cast<const SetShaderCommand*>(bytes));
+      break;
+    case CommandType::kSetVertexShader:
+      ok = CommitNativeStateSlot(graphics, batcher, NativeHookStateBatcher::kSlotVertexShader,
+                                 batcher.vertex_shader,
+                                 *static_cast<const SetShaderCommand*>(bytes));
+      break;
+    case CommandType::kSetVertexDeclaration:
+      ok = CommitNativeStateSlot(graphics, batcher, NativeHookStateBatcher::kSlotVertexDeclaration,
+                                 batcher.vertex_declaration,
+                                 *static_cast<const SetVertexDeclarationCommand*>(bytes));
+      break;
+    case CommandType::kSetTexture: {
+      const auto& incoming = *static_cast<const SetTextureCommand*>(bytes);
+      const size_t slot = NativeHookStateBatcher::kSlotTextureBase + incoming.stage;
+      auto& shadow = batcher.textures[incoming.stage];
+      const bool had_pending_font =
+          ((batcher.pending_mask & (uint64_t{1} << slot)) != 0) && shadow.vector_font_id != 0;
+      ok = CommitNativeStateSlot(graphics, batcher, slot, shadow, incoming, !had_pending_font);
+      break;
+    }
+    case CommandType::kSetDepthStencil:
+      ok = CommitNativeStateSlot(graphics, batcher, NativeHookStateBatcher::kSlotDepthStencil,
+                                 batcher.depth_stencil,
+                                 *static_cast<const SetDepthStencilCommand*>(bytes));
+      break;
+    case CommandType::kSetRenderTarget: {
+      const auto& incoming = *static_cast<const SetRenderTargetCommand*>(bytes);
+      ok = CommitNativeStateSlot(
+          graphics, batcher, NativeHookStateBatcher::kSlotRenderTargetBase + incoming.index,
+          batcher.render_targets[incoming.index], incoming);
+      break;
+    }
+    case CommandType::kSetVertexStream: {
+      const auto& incoming = *static_cast<const SetVertexStreamCommand*>(bytes);
+      ok = CommitNativeStateSlot(
+          graphics, batcher, NativeHookStateBatcher::kSlotVertexStreamBase + incoming.stream,
+          batcher.vertex_streams[incoming.stream], incoming);
+      break;
+    }
+    case CommandType::kSetIndexBuffer:
+      ok = CommitNativeStateSlot(graphics, batcher, NativeHookStateBatcher::kSlotIndexBuffer,
+                                 batcher.index_buffer,
+                                 *static_cast<const SetIndexBufferCommand*>(bytes));
+      break;
+    default:
+      return StateBatchAttempt::kNotBatchable;
+  }
+  return ok ? StateBatchAttempt::kBuffered : StateBatchAttempt::kFlushFailed;
+}
+
 template <typename Command>
 bool SubmitNativeCommand(const Command& command) {
   uint32_t help_device = 0;
@@ -3478,8 +3791,28 @@ bool SubmitNativeCommand(const Command& command) {
     // [ps5 port] Outside the fire, TV and phone traces and the pass markers
     // (always, in play) the wrapper chain below ends in this same call; go
     // straight there instead of through four out-of-line checks per command.
-    const bool plain = !FireTraceConfig().enabled && !TvTraceConfig().enabled &&
-                       !PhoneTraceConfig().enabled && !gta4::gpu_pass::MarkersRequested();
+    const bool plain = PlainNativeCommandSubmissionActive();
+    if (plain) {
+      const StateBatchAttempt attempt =
+          TryBufferNativeStateBytes(graphics, command.header.type, &command, sizeof(command));
+      if (attempt != StateBatchAttempt::kNotBatchable) {
+        const bool ok = (attempt == StateBatchAttempt::kBuffered);
+        GTA4_HelpTraceNativeSubmission(uint32_t(command.header.type), help_device, ok, false);
+        return ok;
+      }
+    }
+    NativeHookStateBatcher& batcher = g_native_state_batcher;
+    if (batcher.command_count != 0 && !FlushNativeStateBatch(graphics, batcher)) {
+      GTA4_HelpTraceNativeSubmission(uint32_t(command.header.type), help_device, false, false);
+      return false;
+    }
+    if (!plain && batcher.valid_mask != 0) {
+      InvalidateNativeStateBatchShadow(batcher);
+    }
+    if (BumpsHookStateEpoch(command.header.type)) {
+      g_hook_state_epoch.fetch_add(1, std::memory_order_release);
+      InvalidateNativeStateBatchShadow(batcher);
+    }
     const bool accepted =
         plain ? graphics->SubmitTitleCommand(kTitleId, kTitleCommandAbi, &command, sizeof(command))
               : SubmitFireTracedCommand(&command, sizeof(command), phone_device);
@@ -3888,20 +4221,74 @@ void RegisterNativeShader(PPCContext& ctx, uint8_t* base, GuestFunction implemen
   }
 }
 
+struct FastVertexDeclarationCacheSlot {
+  uint32_t declaration = 0;
+  uint32_t element_count = 0;
+  uint32_t maximum_stream = 0;
+  uint32_t reserved = 0;
+  uint64_t epoch = 0;
+  uint64_t raw_signature = 0;
+};
+
+constexpr size_t kFastVertexDeclarationCacheSize = 128;
+constinit thread_local std::array<FastVertexDeclarationCacheSlot, kFastVertexDeclarationCacheSize>
+    g_fast_vdecl_cache{};
+
+inline uint64_t HashRawGuestVertexElements(const uint8_t* elem_ptr, uint32_t element_count,
+                                           uint32_t maximum_stream) {
+  uint64_t sig = ((uint64_t(maximum_stream) << 32) | element_count) ^ 0x9e3779b97f4a7c15ull;
+  for (uint32_t i = 0; i < element_count; ++i, elem_ptr += sizeof(VertexElement)) {
+    uint64_t lo = 0;
+    uint32_t hi = 0;
+    std::memcpy(&lo, elem_ptr, sizeof(lo));
+    std::memcpy(&hi, elem_ptr + 8, sizeof(hi));
+    hi &= 0x00FFFFFFu;  // ignore guest byte +11 padding
+    const __uint128_t p0 =
+        __uint128_t(sig ^ lo) * __uint128_t(0x9E3779B185EBCA87ull);
+    sig = uint64_t(p0) ^ uint64_t(p0 >> 64);
+    const __uint128_t p1 =
+        __uint128_t(sig ^ uint64_t(hi)) * __uint128_t(0xC2B2AE3D27D4EB4Full);
+    sig = uint64_t(p1) ^ uint64_t(p1 >> 64);
+  }
+  return sig;
+}
+
 bool SubmitNativeVertexDeclaration(uint8_t* base, uint32_t device, uint32_t declaration) {
   // The GTA IV default-state table binds 0xFFFF before any declaration object
   // exists. The generated setter stores this value but never dereferences it.
-  if (declaration <= UINT16_MAX || declaration == UINT32_MAX ||
-      LoadU32(base, declaration) != kVertexDeclarationMagic) {
+  if (declaration <= UINT16_MAX || declaration == UINT32_MAX) {
+    return false;
+  }
+  const uint8_t* const decl_ptr = GuestPointer(base, declaration);
+  uint32_t raw_magic = 0;
+  std::memcpy(&raw_magic, decl_ptr, sizeof(raw_magic));
+  if (__builtin_bswap32(raw_magic) != kVertexDeclarationMagic) {
     return false;
   }
 
-  const uint32_t element_count = LoadU32(base, declaration + kVertexDeclarationElementCountOffset);
-  const uint32_t maximum_stream =
-      LoadU32(base, declaration + kVertexDeclarationMaximumStreamOffset);
+  uint32_t raw_element_count = 0;
+  uint32_t raw_maximum_stream = 0;
+  std::memcpy(&raw_element_count, decl_ptr + kVertexDeclarationElementCountOffset,
+              sizeof(raw_element_count));
+  std::memcpy(&raw_maximum_stream, decl_ptr + kVertexDeclarationMaximumStreamOffset,
+              sizeof(raw_maximum_stream));
+  const uint32_t element_count = __builtin_bswap32(raw_element_count);
+  const uint32_t maximum_stream = __builtin_bswap32(raw_maximum_stream);
   if (!element_count || element_count > kMaximumVertexElementCount ||
       maximum_stream >= kVertexStreamCount) {
     return false;
+  }
+
+  const uint8_t* const elements_ptr = decl_ptr + kVertexDeclarationElementsOffset;
+  const uint64_t current_epoch = g_vdecl_registration_epoch.load(std::memory_order_acquire);
+  const uint64_t raw_sig =
+      HashRawGuestVertexElements(elements_ptr, element_count, maximum_stream);
+  FastVertexDeclarationCacheSlot& cache_slot =
+      g_fast_vdecl_cache[(declaration >> 4) & (kFastVertexDeclarationCacheSize - 1)];
+  if (cache_slot.epoch == current_epoch && cache_slot.declaration == declaration &&
+      cache_slot.element_count == element_count && cache_slot.maximum_stream == maximum_stream &&
+      cache_slot.raw_signature == raw_sig) {
+    return true;
   }
 
   RegisterVertexDeclarationCommand command{};
@@ -3909,18 +4296,21 @@ bool SubmitNativeVertexDeclaration(uint8_t* base, uint32_t device, uint32_t decl
   command.declaration = declaration;
   command.element_count = element_count;
   command.maximum_stream = maximum_stream;
-  const uint32_t elements = declaration + kVertexDeclarationElementsOffset;
   for (uint32_t index = 0; index < element_count; ++index) {
-    const uint32_t element = elements + index * sizeof(VertexElement);
+    const uint8_t* const element = elements_ptr + index * sizeof(VertexElement);
     VertexElement& output = command.elements[index];
-    output.stream =
-        __builtin_bswap16(*reinterpret_cast<volatile uint16_t*>(GuestPointer(base, element)));
-    output.offset =
-        __builtin_bswap16(*reinterpret_cast<volatile uint16_t*>(GuestPointer(base, element + 2)));
-    output.type = LoadU32(base, element + 4);
-    output.method = LoadU8(base, element + 8);
-    output.usage = LoadU8(base, element + 9);
-    output.usage_index = LoadU8(base, element + 10);
+    uint16_t raw_stream = 0;
+    uint16_t raw_offset = 0;
+    uint32_t raw_type = 0;
+    std::memcpy(&raw_stream, element, sizeof(raw_stream));
+    std::memcpy(&raw_offset, element + 2, sizeof(raw_offset));
+    std::memcpy(&raw_type, element + 4, sizeof(raw_type));
+    output.stream = __builtin_bswap16(raw_stream);
+    output.offset = __builtin_bswap16(raw_offset);
+    output.type = __builtin_bswap32(raw_type);
+    output.method = element[8];
+    output.usage = element[9];
+    output.usage_index = element[10];
     output.padding = 0;
   }
 
@@ -3936,6 +4326,7 @@ bool SubmitNativeVertexDeclaration(uint8_t* base, uint32_t device, uint32_t decl
     std::lock_guard lock(g_vertex_declaration_diagnostic_mutex);
     if (const auto known = g_registered_vertex_declarations.find(declaration);
         known != g_registered_vertex_declarations.end() && known->second == content) {
+      cache_slot = {declaration, element_count, maximum_stream, 0, current_epoch, raw_sig};
       return true;
     }
     if (g_logged_vertex_declarations.size() < kVertexDeclarationDiagnosticLimit) {
@@ -3956,6 +4347,8 @@ bool SubmitNativeVertexDeclaration(uint8_t* base, uint32_t device, uint32_t decl
   if (SubmitNativeCommand(command)) {
     std::lock_guard lock(g_vertex_declaration_diagnostic_mutex);
     g_registered_vertex_declarations[declaration] = content;
+    cache_slot = {declaration, element_count, maximum_stream, 0,
+                  g_vdecl_registration_epoch.load(std::memory_order_acquire), raw_sig};
   }
   return true;
 }
@@ -3991,14 +4384,14 @@ bool IsDrawCommandType(CommandType type) {
          type == CommandType::kDrawIndexedPrimitive;
 }
 
-void PatchCommandDevice(std::vector<uint8_t>& bytes, uint32_t device) {
+void PatchCommandDevice(std::span<uint8_t> bytes, uint32_t device) {
   if (bytes.size() < sizeof(CommandHeader) + sizeof(device)) {
     return;
   }
   std::memcpy(bytes.data() + sizeof(CommandHeader), &device, sizeof(device));
 }
 
-void PatchCachedDrawExecutionState(std::vector<uint8_t>& bytes, CommandType type,
+void PatchCachedDrawExecutionState(std::span<uint8_t> bytes, CommandType type,
                                    const LightingContext& lighting) {
   const auto patch = [&bytes, &lighting]<typename DrawCommand>() {
     if (bytes.size() != sizeof(DrawCommand)) {
@@ -4034,8 +4427,29 @@ bool SubmitCapturedNativeCommand(PPCContext& ctx, uint8_t* base, uint32_t device
     return false;
   }
 
-  std::vector<uint8_t> bytes = captured.bytes;
+  alignas(8) std::array<uint8_t, 256> inline_bytes{};
+  std::vector<uint8_t> heap_bytes;
+  std::span<uint8_t> bytes;
+  if (captured.bytes.size() <= inline_bytes.size()) {
+    std::memcpy(inline_bytes.data(), captured.bytes.data(), captured.bytes.size());
+    bytes = std::span<uint8_t>(inline_bytes.data(), captured.bytes.size());
+  } else {
+    heap_bytes = captured.bytes;
+    bytes = std::span<uint8_t>(heap_bytes.data(), heap_bytes.size());
+  }
   PatchCommandDevice(bytes, device);
+
+  const bool plain_replay =
+      PlainNativeCommandSubmissionActive() && !captured.fire_capture && !g_fire_context.occurrence;
+  if (plain_replay && captured.payload.empty() && !captured.draw_snapshot.valid &&
+      !IsDrawCommandType(captured.type)) {
+    const StateBatchAttempt attempt =
+        TryBufferNativeStateBytes(graphics, captured.type, bytes.data(), bytes.size());
+    if (attempt != StateBatchAttempt::kNotBatchable) {
+      return attempt == StateBatchAttempt::kBuffered;
+    }
+  }
+
   // Selector-filtered cached lists do not preserve a trustworthy predecessor
   // dirty-mask chain. The scoped replay snapshot is authoritative, so force a
   // conservative semantic refresh for every replayed draw. The local-light ID
@@ -4169,11 +4583,27 @@ bool SubmitCapturedNativeCommand(PPCContext& ctx, uint8_t* base, uint32_t device
                        constants_hash, transform_hash, false);
     }
     if(IsDrawCommandType(captured.type))temporal_host::Draw(base,device);
-    accepted = (g_fire_context.occurrence || captured.fire_capture)
-        ? SubmitFireTracedCommand(bytes.data(), bytes.size(), device, captured.fire_capture.get(), command_list, replay_command_ordinal, &fire_live, &fire_applied)
-        : TvDetailActive() ? SubmitTvTracedCommand(bytes.data(), bytes.size(), device)
-        : SubmitPhoneTracedCommand(bytes.data(), bytes.size(), device,
-                                   trace_phone_replay ? &phone_replay : nullptr);
+    if (!FlushNativeStateBatch(graphics, g_native_state_batcher)) {
+      return false;
+    }
+    if (!plain_replay || TvDetailActive() || trace_phone_replay) {
+      InvalidateNativeStateBatchShadow(g_native_state_batcher);
+    }
+    if (BumpsHookStateEpoch(captured.type)) {
+      g_hook_state_epoch.fetch_add(1, std::memory_order_release);
+      InvalidateNativeStateBatchShadow(g_native_state_batcher);
+    }
+    accepted =
+        (plain_replay && !TvDetailActive() && !trace_phone_replay)
+            ? graphics->SubmitTitleCommand(kTitleId, kTitleCommandAbi, bytes.data(), bytes.size())
+            : (g_fire_context.occurrence || captured.fire_capture)
+                  ? SubmitFireTracedCommand(bytes.data(), bytes.size(), device,
+                                            captured.fire_capture.get(), command_list,
+                                            replay_command_ordinal, &fire_live, &fire_applied)
+                  : TvDetailActive() ? SubmitTvTracedCommand(bytes.data(), bytes.size(), device)
+                                     : SubmitPhoneTracedCommand(
+                                           bytes.data(), bytes.size(), device,
+                                           trace_phone_replay ? &phone_replay : nullptr);
   }
   if (trace_gbuffer_replay) {
     const auto [constants_hash, transform_hash] = capture_live_hashes();
@@ -4266,6 +4696,9 @@ bool ReplayCachedNativeCommandList(PPCContext& ctx, uint8_t* base, uint32_t devi
       ++submitted_count;
     }
   }
+  if (g_native_state_batcher.command_count != 0) {
+    FlushCurrentThreadNativeStateBatch(GetNativeGraphicsSystem());
+  }
   return true;
 }
 
@@ -4335,10 +4768,13 @@ void InitializeNativeCommandScratch(uint8_t* base, uint32_t device) {
 
 NativeDirtyState ConsumeNativeDrawDirtyState(uint8_t* base, uint32_t device) {
   NativeDirtyState dirty_state{};
-  for (uint32_t index = 0; index < dirty_state.words.size(); ++index) {
-    dirty_state.words[index] = LoadU64(base, device + index * sizeof(uint64_t));
-    StoreU64(base, device + index * sizeof(uint64_t), 0);
+  uint8_t* const dev_ptr = GuestPointer(base, device);
+  for (size_t index = 0; index < dirty_state.words.size(); ++index) {
+    uint64_t raw = 0;
+    std::memcpy(&raw, dev_ptr + index * sizeof(uint64_t), sizeof(raw));
+    dirty_state.words[index] = __builtin_bswap64(raw);
   }
+  std::memset(dev_ptr, 0, dirty_state.words.size() * sizeof(uint64_t));
   return dirty_state;
 }
 
@@ -4431,14 +4867,23 @@ void SetShaderConstantsNative(PPCContext& ctx, uint8_t* base, uint32_t first_reg
   const uint32_t device = ctx.r3.u32;
   uint32_t source = ctx.r5.u32;
   uint32_t destination = uint32_t((ctx.r4.u32 + first_register) << 4) + device;
-  for (uint32_t count = ctx.r6.u32; count; --count, source += 16, destination += 16) {
-    uint8_t vector[16];
-    std::memcpy(vector, base + source, sizeof(vector));
-    std::memcpy(base + (destination & ~0xFu), vector, sizeof(vector));
+  const uint32_t count = ctx.r6.u32;
+  const uint32_t dest_aligned = destination & ~0xFu;
+  const size_t total_bytes = size_t(count) * 16u;
+  if (count &&
+      uint64_t(source) + total_bytes <= 0x100000000ull &&
+      uint64_t(dest_aligned) + total_bytes <= 0x100000000ull) {
+    std::memcpy(base + dest_aligned, base + source, total_bytes);
+  } else {
+    for (uint32_t rem = count; rem; --rem, source += 16, destination += 16) {
+      uint8_t vector[16];
+      std::memcpy(vector, base + source, sizeof(vector));
+      std::memcpy(base + (destination & ~0xFu), vector, sizeof(vector));
+    }
   }
   uint64_t mask;
   std::memcpy(&mask, base + device + mask_offset, sizeof(mask));
-  mask = __builtin_bswap64(__builtin_bswap64(mask) | ctx.r7.u64);
+  mask |= __builtin_bswap64(ctx.r7.u64);
   std::memcpy(base + device + mask_offset, &mask, sizeof(mask));
 }
 
@@ -5381,6 +5826,7 @@ extern "C" void sub_82A416B8(PPCContext& ctx, uint8_t* base) {
     // A new device registers its declarations afresh.
     std::lock_guard lock(g_vertex_declaration_diagnostic_mutex);
     g_registered_vertex_declarations.clear();
+    g_vdecl_registration_epoch.fetch_add(1, std::memory_order_release);
   }
   SubmitNativeCommand(command);
   ctx.r3.u32 = 0;
@@ -5538,7 +5984,9 @@ bool ShadowTraceActive(uint8_t* base) {
   }
 #endif
   if (!frames) {
-    g_shadow_trace_value = 0;
+    if (g_shadow_trace_value) {
+      g_shadow_trace_value = 0;
+    }
     return false;
   }
   const uint32_t frame = GetNativeLightSubmittedFrame(base);
@@ -5789,6 +6237,12 @@ extern "C" void D3DResource_Release(PPCContext& ctx, uint8_t* base) {
       std::lock_guard lock(g_native_resource_lock_mutex);
       g_native_resource_locks.erase(resource);
     }
+    {
+      std::lock_guard lock(g_vertex_declaration_diagnostic_mutex);
+      if (g_registered_vertex_declarations.erase(resource)) {
+        g_vdecl_registration_epoch.fetch_add(1, std::memory_order_release);
+      }
+    }
     ReleaseResourceCommand command;
     command.resource = resource;
     SubmitNativeCommand(command);
@@ -5912,16 +6366,32 @@ extern "C" void sub_82A44B78(PPCContext& ctx, uint8_t* base) {
     return;
   }
   // [ps5 port] Read once: each read of the thread-local is a call on the PS5.
-  const uint32_t vector_font_id = g_vector_font_id;
+  // Skip the TLS call completely when no thread has a vector font bound.
+  const uint32_t vector_font_id =
+      g_vector_font_bindings_active.load(std::memory_order_relaxed) != 0 ? g_vector_font_id : 0u;
 
-  const uint32_t slot = device + kTextureHandleBase + stage * 4;
-  const uint32_t previous = LoadU32(base, slot);
+  uint8_t* const dev_ptr = GuestPointer(base, device);
+  const auto load_dev_u32 = [dev_ptr](uint32_t offset) noexcept -> uint32_t {
+    uint32_t raw = 0;
+    std::memcpy(&raw, dev_ptr + offset, sizeof(raw));
+    return __builtin_bswap32(raw);
+  };
+  const auto store_dev_u32 = [dev_ptr](uint32_t offset, uint32_t value) noexcept {
+    const uint32_t raw = __builtin_bswap32(value);
+    std::memcpy(dev_ptr + offset, &raw, sizeof(raw));
+  };
+
+  const uint32_t slot_offset = kTextureHandleBase + stage * 4;
+  const uint32_t previous = load_dev_u32(slot_offset);
   std::array<uint32_t, 6> source_descriptor{};
   std::array<uint32_t, 6> final_fetch{};
   if (texture) {
-    const uint32_t fetch = device + kTextureFetchBase + stage * 24;
+    const uint32_t fetch_offset = kTextureFetchBase + stage * 24;
+    const uint8_t* const tex_ptr = GuestPointer(base, texture + 28);
     for (size_t index = 0; index < source_descriptor.size(); ++index) {
-      source_descriptor[index] = LoadU32(base, texture + 28 + uint32_t(index) * 4);
+      uint32_t raw = 0;
+      std::memcpy(&raw, tex_ptr + index * sizeof(uint32_t), sizeof(raw));
+      source_descriptor[index] = __builtin_bswap32(raw);
     }
     uint32_t word0 = source_descriptor[0];
     uint32_t word4 = EncodeNativeFetchAddress(source_descriptor[1]);
@@ -5929,30 +6399,34 @@ extern "C" void sub_82A44B78(PPCContext& ctx, uint8_t* base) {
     uint32_t word12 = source_descriptor[3];
     uint32_t word16 = source_descriptor[4];
     uint32_t word20 = EncodeNativeFetchAddress(source_descriptor[5]);
-    word0 = (word0 & 0xFFC003FF) | (LoadU32(base, fetch) & 0x003FFC00);
-    word4 = (word4 & 0xFFFFF7FF) | (LoadU32(base, fetch + 4) & 0x00000800);
-    word12 = (word12 & 0x8007FFFF) | (LoadU32(base, fetch + 12) & 0x7FF80000);
-    word16 = (word16 & 0x000003FC) | (LoadU32(base, fetch + 16) & 0xFFFFFC03);
+    word0 = (word0 & 0xFFC003FF) | (load_dev_u32(fetch_offset) & 0x003FFC00);
+    word4 = (word4 & 0xFFFFF7FF) | (load_dev_u32(fetch_offset + 4) & 0x00000800);
+    word12 = (word12 & 0x8007FFFF) | (load_dev_u32(fetch_offset + 12) & 0x7FF80000);
+    word16 = (word16 & 0x000003FC) | (load_dev_u32(fetch_offset + 16) & 0xFFFFFC03);
 
-    uint32_t lower_mip = std::rotl(LoadU32(base, texture + 44), 30) & 0xF;
-    lower_mip = std::max<uint32_t>(lower_mip, LoadU8(base, device + 11942 + stage));
+    const uint32_t tex_word44 = source_descriptor[4];
+    uint32_t lower_mip = std::rotl(tex_word44, 30) & 0xF;
+    lower_mip = std::max<uint32_t>(lower_mip, dev_ptr[11942 + stage]);
     word16 = (word16 & 0xFFFFFFC3) | ((lower_mip << 2) & 0x3C);
-    uint32_t upper_mip = std::rotl(LoadU32(base, texture + 44), 26) & 0xF;
-    upper_mip = std::min<uint32_t>(upper_mip, LoadU8(base, device + 11968 + stage));
+    uint32_t upper_mip = std::rotl(tex_word44, 26) & 0xF;
+    upper_mip = std::min<uint32_t>(upper_mip, dev_ptr[11968 + stage]);
     word16 = (word16 & 0xFFFFFC3F) | ((upper_mip << 6) & 0x3C0);
-    word20 = (word20 & 0xFFFFFE00) | (LoadU32(base, fetch + 20) & 0x000001FF);
+    word20 = (word20 & 0xFFFFFE00) | (load_dev_u32(fetch_offset + 20) & 0x000001FF);
 
-    StoreU32(base, fetch, word0);
-    StoreU32(base, fetch + 4, word4);
-    StoreU32(base, fetch + 8, word8);
-    StoreU32(base, fetch + 12, word12);
-    StoreU32(base, fetch + 16, word16);
-    StoreU32(base, fetch + 20, word20);
+    store_dev_u32(fetch_offset, word0);
+    store_dev_u32(fetch_offset + 4, word4);
+    store_dev_u32(fetch_offset + 8, word8);
+    store_dev_u32(fetch_offset + 12, word12);
+    store_dev_u32(fetch_offset + 16, word16);
+    store_dev_u32(fetch_offset + 20, word20);
     final_fetch = {word0, word4, word8, word12, word16, word20};
-    StoreU64(base, device + 24, LoadU64(base, device + 24) | dirty_mask);
+    uint64_t raw_dirty = 0;
+    std::memcpy(&raw_dirty, dev_ptr + 24, sizeof(raw_dirty));
+    raw_dirty |= __builtin_bswap64(dirty_mask);
+    std::memcpy(dev_ptr + 24, &raw_dirty, sizeof(raw_dirty));
   }
 
-  if (HookDiagnosticsEnabled(rex::diagnostics::Category::kNativeTrace) && vector_font_id &&
+  if (vector_font_id && HookDiagnosticsEnabled(rex::diagnostics::Category::kNativeTrace) &&
       g_vector_font_texture_trace_count.load(std::memory_order_relaxed) < 64 &&
       REXCVAR_QUERY(bool, gta4_trace_vector_fonts)) {
     const uint64_t trace = ++g_vector_font_texture_trace_count;
@@ -5970,8 +6444,13 @@ extern "C" void sub_82A44B78(PPCContext& ctx, uint8_t* base) {
     }
   }
 
-  StoreU32(base, slot, texture);
-  RetireNativeBoundResource(base, device, previous);
+  store_dev_u32(slot_offset, texture);
+  if (previous) {
+    const uint32_t live_fence = load_dev_u32(kLiveResourceFenceOffset);
+    if (live_fence) {
+      StoreU32(base, previous + kResourceFenceOffset, live_fence);
+    }
+  }
   SetTextureCommand command{};
   command.device = device;
   command.stage = stage;
@@ -5983,12 +6462,13 @@ extern "C" void sub_82A44B78(PPCContext& ctx, uint8_t* base) {
       SHADOW_TRACE("shadow-trace: frame={} sample stage={} texture={:08X} target={} fetch={} "
                   "rt0={:08X}",
                   GetNativeLightSubmittedFrame(base), stage, texture, target,
-                  ShadowTargetFetch(base, texture), LoadU32(base, device + kRenderTargetBase * 4));
+                  ShadowTargetFetch(base, texture), load_dev_u32(kRenderTargetBase * 4));
     }
   }
   // (The owner only for a font: the trace ignores bindings without one.)
-  GTA4_FontSelectionTraceBinding(vector_font_id, vector_font_id ? g_vector_font_owner : 0,
-                                 texture, stage);
+  if (vector_font_id) {
+    GTA4_FontSelectionTraceBinding(vector_font_id, g_vector_font_owner, texture, stage);
+  }
   SubmitNativeCommand(command);
 }
 

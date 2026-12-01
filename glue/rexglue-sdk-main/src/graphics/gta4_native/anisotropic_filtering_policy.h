@@ -15,31 +15,62 @@ struct MaterialAnisotropicFilterState {
   bool operator==(const MaterialAnisotropicFilterState&) const = default;
 };
 
-// Keep non-material and unknown settings title-authored. Treat 1x as disabled
-// anisotropy so the independent texture-filtering selection remains intact;
-// enabling anisotropy with a 1.0 clamp has historically varied across Vulkan
-// implementations. Higher ratios use linear sampling consistently.
+enum class MaterialAnisotropicFilterMode : uint8_t {
+  kTitleAuthored,
+  k1x,
+  k2x,
+  k4x,
+  k8x,
+  k16x,
+};
+
+constexpr MaterialAnisotropicFilterMode ParseMaterialAnisotropicFilteringMode(
+    std::string_view override_value) {
+  if (override_value == "1x") {
+    return MaterialAnisotropicFilterMode::k1x;
+  }
+  if (override_value == "2x") {
+    return MaterialAnisotropicFilterMode::k2x;
+  }
+  if (override_value == "4x") {
+    return MaterialAnisotropicFilterMode::k4x;
+  }
+  if (override_value == "8x") {
+    return MaterialAnisotropicFilterMode::k8x;
+  }
+  if (override_value == "16x") {
+    return MaterialAnisotropicFilterMode::k16x;
+  }
+  return MaterialAnisotropicFilterMode::kTitleAuthored;
+}
+
 constexpr MaterialAnisotropicFilterState ApplyMaterialAnisotropicFiltering(
-    MaterialAnisotropicFilterState title_state, std::string_view override_value,
+    MaterialAnisotropicFilterState title_state, MaterialAnisotropicFilterMode mode,
     bool material_filter_eligible) {
-  if (!material_filter_eligible) {
+  if (!material_filter_eligible || mode == MaterialAnisotropicFilterMode::kTitleAuthored) {
+    return title_state;
+  }
+  if (mode == MaterialAnisotropicFilterMode::k1x) {
+    title_state.aniso_filter = xenos::AnisoFilter::kDisabled;
     return title_state;
   }
 
-  xenos::AnisoFilter override_filter;
-  if (override_value == "1x") {
-    title_state.aniso_filter = xenos::AnisoFilter::kDisabled;
-    return title_state;
-  } else if (override_value == "2x") {
-    override_filter = xenos::AnisoFilter::kMax_2_1;
-  } else if (override_value == "4x") {
-    override_filter = xenos::AnisoFilter::kMax_4_1;
-  } else if (override_value == "8x") {
-    override_filter = xenos::AnisoFilter::kMax_8_1;
-  } else if (override_value == "16x") {
-    override_filter = xenos::AnisoFilter::kMax_16_1;
-  } else {
-    return title_state;
+  xenos::AnisoFilter override_filter = xenos::AnisoFilter::kDisabled;
+  switch (mode) {
+    case MaterialAnisotropicFilterMode::k2x:
+      override_filter = xenos::AnisoFilter::kMax_2_1;
+      break;
+    case MaterialAnisotropicFilterMode::k4x:
+      override_filter = xenos::AnisoFilter::kMax_4_1;
+      break;
+    case MaterialAnisotropicFilterMode::k8x:
+      override_filter = xenos::AnisoFilter::kMax_8_1;
+      break;
+    case MaterialAnisotropicFilterMode::k16x:
+      override_filter = xenos::AnisoFilter::kMax_16_1;
+      break;
+    default:
+      return title_state;
   }
 
   title_state.min_filter = xenos::TextureFilter::kLinear;
@@ -47,6 +78,17 @@ constexpr MaterialAnisotropicFilterState ApplyMaterialAnisotropicFiltering(
   title_state.mip_filter = xenos::TextureFilter::kLinear;
   title_state.aniso_filter = override_filter;
   return title_state;
+}
+
+// Keep non-material and unknown settings title-authored. Treat 1x as disabled
+// anisotropy so the independent texture-filtering selection remains intact;
+// enabling anisotropy with a 1.0 clamp has historically varied across Vulkan
+// implementations. Higher ratios use linear sampling consistently.
+constexpr MaterialAnisotropicFilterState ApplyMaterialAnisotropicFiltering(
+    MaterialAnisotropicFilterState title_state, std::string_view override_value,
+    bool material_filter_eligible) {
+  return ApplyMaterialAnisotropicFiltering(
+      title_state, ParseMaterialAnisotropicFilteringMode(override_value), material_filter_eligible);
 }
 
 }  // namespace rex::graphics::gta4_native

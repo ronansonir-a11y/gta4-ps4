@@ -168,7 +168,11 @@ inline std::atomic<bool> g_renderer_cpu_compare{false};
 // render thread picks the change up at its next frame.
 inline std::atomic<bool> g_lean_capture{true};
 inline std::atomic<bool> g_lean_capture_compare{false};
+#if defined(__ORBIS__)
+inline std::atomic<bool> g_capture_prefetch{false};
+#else
 inline std::atomic<bool> g_capture_prefetch{true};
+#endif
 // The layout the Renderer Threads setting asks for at start.
 inline uint64_t RendererCpuMaskFor(std::string_view setting) {
   if (setting == "any") return 0;
@@ -196,6 +200,23 @@ inline void FollowRendererCpuMask(uint64_t& applied, RendererRole role) {
   applied = mask;
   scePthreadSetaffinity(pthread_self(), RendererRoleMask(mask, role));
 }
+#elif defined(__ORBIS__)
+extern "C" int32_t rex_orbis_pthread_setaffinity(pthread_t, uint64_t)
+    asm("scePthreadSetaffinity");
+extern "C" int32_t rex_orbis_pthread_getaffinity(pthread_t, uint64_t*)
+    asm("scePthreadGetaffinity");
+inline void NoteCpu(std::atomic<uint32_t>&) {}
+inline void KeepRendererThreadOnItsCpus() {
+  uint64_t process_mask = 0;
+  rex_orbis_pthread_getaffinity(pthread_self(), &process_mask);
+  process_mask &= 0x7Fu;
+  if (!process_mask) process_mask = 0x3Fu;
+  // Keep background retirement off the dedicated audio core (core 5) when
+  // available so command recycling never preempts the 5.3 ms audio mixer.
+  const uint64_t non_audio = process_mask & ~(uint64_t{1} << 5);
+  if (non_audio) rex_orbis_pthread_setaffinity(pthread_self(), non_audio);
+}
+inline void FollowRendererCpuMask(uint64_t&, RendererRole) {}
 #else
 inline void NoteCpu(std::atomic<uint32_t>&) {}
 inline void KeepRendererThreadOnItsCpus() {}

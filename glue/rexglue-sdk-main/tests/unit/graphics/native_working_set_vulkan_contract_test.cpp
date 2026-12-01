@@ -8,6 +8,7 @@
 #include <vector>
 #include "graphics/gta4_native/native_working_set.h"
 #include "graphics/gta4_native/native_descriptor_backend.h"
+#include "graphics/gta4_native/native_spirv_descriptor_remap.h"
 
 // Compile the production Vulkan binding integration in a command-recording
 // fixture. The planner and all descriptor publication code are the real source;
@@ -15,6 +16,7 @@
 namespace descriptor_runtime_contract {
 using rex::graphics::gta4_native::NativeDescriptorStatus;
 using rex::graphics::gta4_native::NativeDescriptorWorkingSet;
+using rex::graphics::gta4_native::NativeMergedTextureBinding;
 constexpr size_t kShaderTextureCount = 4;
 struct NativeFrameContextRing {
   static constexpr uint32_t kSlotCount = 2;
@@ -37,7 +39,7 @@ namespace performance {
 enum class Counter { kDescriptorEntriesWritten };
 }
 struct Driver {
-  std::map<uint64_t, std::vector<VkDescriptorImageInfo>> descriptors;
+  std::map<std::pair<uint64_t, uint32_t>, std::vector<VkDescriptorImageInfo>> descriptors;
   uint64_t calls = 0, writes = 0;
   void vkUpdateDescriptorSets(VkDevice, uint32_t count, const VkWriteDescriptorSet* updates,
                               uint32_t, const VkCopyDescriptorSet*) {
@@ -47,7 +49,7 @@ struct Driver {
       const auto& update = updates[i];
       REQUIRE(update.sType == VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
       REQUIRE(update.descriptorCount > 0);
-      auto& copy = descriptors[NativeVulkanHandleIdentity(update.dstSet)];
+      auto& copy = descriptors[{NativeVulkanHandleIdentity(update.dstSet), update.dstBinding}];
       // Vulkan updates only the requested range; an unwritten tail retains
       // its previous resource references. Do not let the fake driver erase it.
       copy.resize(std::max(copy.size(), size_t(update.dstArrayElement) + update.descriptorCount));
@@ -196,12 +198,12 @@ TEST_CASE("production indexed binding code publishes complete page-local Vulkan 
                                         key.images_3d[stage], key.images_cube[stage]};
         for (size_t dimension = 0; dimension < 4; ++dimension) {
           const auto& set =
-              driver.descriptors.at(NativeVulkanHandleIdentity(page.descriptor_sets[dimension]));
+              driver.descriptors.at({NativeVulkanHandleIdentity(page.descriptor_sets[0]), NativeMergedTextureBinding(uint32_t(dimension))});
           REQUIRE(set.at(command.texture_descriptor_indices[stage]).imageView ==
                   expected[dimension]);
         }
         const auto& set =
-            driver.descriptors.at(NativeVulkanHandleIdentity(page.descriptor_sets[4]));
+            driver.descriptors.at({NativeVulkanHandleIdentity(page.descriptor_sets[0]), NativeMergedTextureBinding(4)});
         REQUIRE(set.at(command.sampler_descriptor_indices[stage]).sampler == key.samplers[stage]);
       }
     }
@@ -274,7 +276,8 @@ TEST_CASE("completed indexed pages clear stale tails and unused pages without to
   for (size_t page_index = 0; page_index < renderer.native_descriptor_pages_.size(); ++page_index) {
     const auto& page = renderer.native_descriptor_pages_[page_index];
     for (size_t dimension = 0; dimension < 5; ++dimension) {
-      const auto set_id = NativeVulkanHandleIdentity(page.descriptor_sets[dimension]);
+      const auto set_id = std::make_pair(NativeVulkanHandleIdentity(page.descriptor_sets[0]),
+                                         NativeMergedTextureBinding(uint32_t(dimension)));
       if (!driver.descriptors.contains(set_id)) continue;
       const auto& values = driver.descriptors.at(set_id);
       if (page_index % 2) {
@@ -300,7 +303,7 @@ TEST_CASE("completed indexed pages clear stale tails and unused pages without to
   for (size_t page_index = 0; page_index < renderer.native_descriptor_pages_.size(); page_index += 2) {
     const auto& page = renderer.native_descriptor_pages_[page_index];
     for (size_t dimension = 0; dimension < 5; ++dimension) {
-      const auto& values = driver.descriptors.at(NativeVulkanHandleIdentity(page.descriptor_sets[dimension]));
+      const auto& values = driver.descriptors.at({NativeVulkanHandleIdentity(page.descriptor_sets[0]), NativeMergedTextureBinding(uint32_t(dimension))});
       for (const auto& value : values) {
         if (dimension == 4) REQUIRE(value.sampler == renderer.null_sampler_);
         else REQUIRE(value.imageView == Handle<VkImageView>(11 + dimension));
@@ -369,7 +372,7 @@ TEST_CASE("persistent pages null holes left by omitted draws", "[pacing]") {
   const auto& page = renderer.native_descriptor_pages_[0];
   for (size_t dimension = 0; dimension < 4; ++dimension) {
     const auto& values = renderer.provider_->gpu.driver.descriptors.at(
-        NativeVulkanHandleIdentity(page.descriptor_sets[dimension]));
+        {NativeVulkanHandleIdentity(page.descriptor_sets[0]), NativeMergedTextureBinding(uint32_t(dimension))});
     for (auto index : a.texture_descriptor_indices)
       REQUIRE(values[index].imageView == Handle<VkImageView>(11 + dimension));
   }

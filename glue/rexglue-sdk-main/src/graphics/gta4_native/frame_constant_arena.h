@@ -81,17 +81,78 @@ class FrameGenerationMap {
   }
 
   InsertResult Insert(const Key& key, const Value& value) {
-    if (Value* existing = Find(key)) {
-      return {existing, false};
+    return FindOrInsertWith(key, [&](Value& out) {
+      out = value;
+      return true;
+    });
+  }
+
+  // Single-hash, single-probe lookup-or-insert. Because generations never
+  // create tombstones, the first slot from an older generation both proves key
+  // absence and marks the exact insertion slot unless the table must grow.
+  template <typename MakeValue>
+  InsertResult FindOrInsertWith(const Key& key, MakeValue&& make_value) {
+    const size_t hash = hasher_(key);
+    if (!buckets_.empty()) {
+      const uint64_t wanted = (generation_ << kTagBits) | Tag(hash);
+      const size_t mask = buckets_.size() - 1;
+      size_t index = hash & mask;
+      for (size_t probe = 0; probe < buckets_.size(); ++probe) {
+        const uint64_t stamp = stamps_[index];
+        if ((stamp >> kTagBits) != generation_) {
+          if (size_ < buckets_.size() / 2) {
+            Value next_value{};
+            if (!make_value(next_value)) {
+              return {};
+            }
+            Bucket& bucket = buckets_[index];
+            bucket.key = key;
+            bucket.value = next_value;
+            stamps_[index] = wanted;
+            ++size_;
+            return {&bucket.value, true};
+          }
+          break;
+        }
+        if (stamp == wanted && equal_(buckets_[index].key, key)) {
+          return {&buckets_[index].value, false};
+        }
+        index = (index + 1) & mask;
+      }
     }
     if (!EnsureInsertionCapacity()) {
       return {};
     }
-    Bucket* bucket = InsertWithoutGrowth(key, value);
+    Value next_value{};
+    if (!make_value(next_value)) {
+      return {};
+    }
+    Bucket* bucket = InsertHashedWithoutGrowth(hash, key, next_value);
     if (!bucket) {
       return {};
     }
     return {&bucket->value, true};
+  }
+
+  // Pre-allocate at least min_buckets (rounded up to a power of two) so steady
+  // gameplay frames never pay mid-frame Rehash spikes on Jaguar.
+  bool ReserveBuckets(size_t min_buckets) {
+    if (min_buckets <= buckets_.size()) {
+      return true;
+    }
+    size_t target = kInitialBucketCount;
+    while (target < min_buckets) {
+      if (target > std::numeric_limits<size_t>::max() / 2) {
+        return false;
+      }
+      target *= 2;
+    }
+    if (buckets_.empty()) {
+      buckets_.resize(target);
+      stamps_.assign(target, 0);
+      return true;
+    }
+    return Rehash(target);
   }
 
   bool CanResetGeneration() const { return generation_ < kMaximumGeneration; }
@@ -116,7 +177,7 @@ class FrameGenerationMap {
   size_t bucket_count() const { return buckets_.size(); }
 
  private:
-  static constexpr size_t kInitialBucketCount = 32;
+  static constexpr size_t kInitialBucketCount = 512;
   static_assert((kInitialBucketCount & (kInitialBucketCount - 1)) == 0);
   static constexpr unsigned kTagBits = 8;
   static constexpr uint64_t kMaximumGeneration = (uint64_t(1) << (64 - kTagBits)) - 1;
@@ -195,7 +256,13 @@ class FrameGenerationMap {
     if (buckets_.empty()) {
       return nullptr;
     }
-    const size_t hash = hasher_(key);
+    return InsertHashedWithoutGrowth(hasher_(key), key, value);
+  }
+
+  Bucket* InsertHashedWithoutGrowth(size_t hash, const Key& key, const Value& value) {
+    if (buckets_.empty()) {
+      return nullptr;
+    }
     const size_t mask = buckets_.size() - 1;
     size_t index = hash & mask;
     for (size_t probe = 0; probe < buckets_.size(); ++probe) {
@@ -253,27 +320,35 @@ class FrameConstantArenaIndex {
         (alignment & (alignment - 1)) != 0) {
       return std::nullopt;
     }
-    if (const Reservation* existing = reservations_.Find(identity)) {
-      if (existing->byte_size != byte_size || (existing->offset & (alignment - 1)) != 0) {
+    const size_t alignment_mask = alignment - 1;
+    size_t reserved_offset = 0;
+    const auto result = reservations_.FindOrInsertWith(identity, [&](Reservation& out) {
+      if (byte_cursor_ > std::numeric_limits<size_t>::max() - alignment_mask) {
+        return false;
+      }
+      const size_t aligned_offset = (byte_cursor_ + alignment_mask) & ~alignment_mask;
+      if (aligned_offset > byte_capacity_ || byte_size > byte_capacity_ - aligned_offset) {
+        return false;
+      }
+      reserved_offset = aligned_offset;
+      out = Reservation{aligned_offset, byte_size};
+      return true;
+    });
+    if (!result) {
+      return std::nullopt;
+    }
+    if (!result.inserted) {
+      if (result.value->byte_size != byte_size || (result.value->offset & alignment_mask) != 0) {
         return std::nullopt;
       }
-      return FrameConstantReservation{existing->offset, existing->byte_size, true};
+      return FrameConstantReservation{result.value->offset, result.value->byte_size, true};
     }
-    const size_t alignment_mask = alignment - 1;
-    if (byte_cursor_ > std::numeric_limits<size_t>::max() - alignment_mask) {
-      return std::nullopt;
-    }
-    const size_t aligned_offset = (byte_cursor_ + alignment_mask) & ~alignment_mask;
-    if (aligned_offset > byte_capacity_ || byte_size > byte_capacity_ - aligned_offset) {
-      return std::nullopt;
-    }
-    const Reservation reservation{aligned_offset, byte_size};
-    const auto insertion = reservations_.Insert(identity, reservation);
-    if (!insertion || !insertion.inserted) {
-      return std::nullopt;
-    }
-    byte_cursor_ = aligned_offset + byte_size;
-    return FrameConstantReservation{aligned_offset, byte_size, false};
+    byte_cursor_ = reserved_offset + byte_size;
+    return FrameConstantReservation{reserved_offset, byte_size, false};
+  }
+
+  bool ReserveLookupBuckets(size_t min_buckets) {
+    return reservations_.ReserveBuckets(min_buckets);
   }
 
   bool MarkSubmitted(uint64_t submission) {

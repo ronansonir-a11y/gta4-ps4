@@ -164,12 +164,10 @@ system::AchievementManager& ReXApp::achievements() const {
 bool ReXApp::OnInitialize() {
 #if REX_PLATFORM_PS4
   mkdir("/data/LibertyRecomp/logs", 0777);
-  setenv("REX_GPU_FLIGHT_TRACE_PATH",
-         "/data/LibertyRecomp/logs/gta4-gpu-flight-20261028-GV.jsonl", 1);
   Ps4ReXAppStartupLog("BUILD_MARKER ps4-paths-record-focus-20261031-XXXVI");
   Ps4ReXAppStartupLog(diagnostics::gpu_flight::IsEnabled()
                           ? "GPU flight trace file opened"
-                          : "GPU flight trace file unavailable");
+                          : "GPU flight trace disabled");
 #endif
   if (!SetupEnvironment()) {
 #if REX_PLATFORM_PS4

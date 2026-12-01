@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#if defined(__PROSPERO__)
+#if defined(__PROSPERO__) || defined(__ORBIS__)
 #include <rex/frame_stats.h>
 #endif
 
@@ -148,6 +148,7 @@ class NativeCommandPool {
         if (EntryConstructed(entry))
           std::destroy_at(std::launder(reinterpret_cast<T*>(EntrySlot(entry)->storage)));
       live_ -= local_.size();  // Taken by the allocator cache, never handed out.
+      local_cached_.store(0, std::memory_order_relaxed);
       // Destruction occurs after the render worker has joined and owners drain.
       assert(live_ == 0);
       for (Slab* slab = slabs_; slab;) {
@@ -165,49 +166,62 @@ class NativeCommandPool {
       for (Slot* slot = first; slot; slot = slot->next) free_.push_back(Entry(slot, slot->constructed));
       live_ -= count;
     }
-    // The next free slot (single allocating thread), and whether it holds a
-    // recycled T, without touching the slot itself.
+    // The next free slot (fast uncontended local cache for the primary
+    // producer, with mutex fallback when another thread allocates concurrently),
+    // and whether it holds a recycled T, without touching the slot itself.
     Slot* AllocateSlot(bool& constructed) {
-      // Allocation is single-threaded (the producer holds its capture mutex),
-      // while slots return from the retirement thread. The allocator swaps out
-      // the whole shared free array under one lock and pops from a private
-      // one. Free slots are tracked as a pointer array, not an intrusive list:
-      // reading a link from a command freed on another core was a cache miss
-      // on every allocation.
-      if (local_.empty()) {
+      if (!local_busy_.test_and_set(std::memory_order_acquire)) {
+        if (local_.empty()) {
+          std::lock_guard lock(mutex_);
+          EnsureFreeAvailableLocked();
+          local_.swap(free_);
+          live_ += local_.size();  // Counted as live while cached; never returned uncached.
+          local_cached_.store(local_.size(), std::memory_order_relaxed);
+        }
+        const uintptr_t entry = local_.back();
+        local_.pop_back();
+        local_cached_.store(local_.size(), std::memory_order_release);
+        if (!local_.empty()) {
+          const auto* next = reinterpret_cast<const char*>(EntrySlot(local_.back()));
+          // [ps5/ps4 port] Only the lines the allocating thread uses, when told
+          // which: fifty prefetches at once filled the core's miss buffers and
+          // stalled here. On Jaguar (8 MABs), skip whole-slot write prefetches
+          // when no selective mask is set and cap masked prefetches to 4 lines.
+          const uint64_t lines = prefetch_lines_;
+          if (lines) {
+#if defined(__ORBIS__)
+            uint32_t issued = 0;
+            for (uint64_t mask = lines; mask && issued < 4; mask &= mask - 1, ++issued)
+              __builtin_prefetch(next + 64 * std::countr_zero(mask), 1);
+#else
+            for (uint64_t mask = lines; mask; mask &= mask - 1)
+              __builtin_prefetch(next + 64 * std::countr_zero(mask), 1);
+#endif
+          } else {
+#if !defined(__ORBIS__)
+            for (size_t offset = 0; offset < sizeof(Slot); offset += 64)
+              __builtin_prefetch(next + offset, 1);
+#else
+            __builtin_prefetch(next, 1);
+#endif
+          }
+        }
+        local_busy_.clear(std::memory_order_release);
+        constructed = EntryConstructed(entry);
+        return EntrySlot(entry);
+      }
+
+      // Rare concurrent producer fallback: allocate directly from shared free_
+      // under mutex_ without touching the primary thread's local_ vector.
+      uintptr_t entry = 0;
+      {
         std::lock_guard lock(mutex_);
         if (free_.empty()) {
-          // Nothing changes until allocation succeeds. Empty storage is not a T.
-          Slab* slab = new Slab;
-          slab->next = slabs_;
-          slabs_ = slab;
-          ++slab_count_;
-          free_.reserve(free_.size() + kSlotsPerSlab);
-          for (Slot& slot : slab->slots) free_.push_back(Entry(&slot, false));
+          EnsureFreeAvailableLocked();
         }
-        local_.swap(free_);
-        live_ += local_.size();  // Counted as live while cached; never returned uncached.
-      }
-      const uintptr_t entry = local_.back();
-      local_.pop_back();
-      // Construction or capture writes most of the command, so start owning
-      // the next free slot's lines now; the following allocation is
-      // microseconds away. (Zeroing the slot here instead measured worse: the
-      // cost is the line ownership transfer from the recorder's core, not the
-      // stale data.)
-      if (!local_.empty()) {
-        const auto* next = reinterpret_cast<const char*>(EntrySlot(local_.back()));
-        // [ps5 port] Only the lines the allocating thread uses, when told
-        // which: fifty prefetches at once filled the core's miss buffers and
-        // stalled here.
-        const uint64_t lines = prefetch_lines_;
-        if (lines) {
-          for (uint64_t mask = lines; mask; mask &= mask - 1)
-            __builtin_prefetch(next + 64 * std::countr_zero(mask), 1);
-        } else {
-          for (size_t offset = 0; offset < sizeof(Slot); offset += 64)
-            __builtin_prefetch(next + offset, 1);
-        }
+        entry = free_.back();
+        free_.pop_back();
+        ++live_;
       }
       constructed = EntryConstructed(entry);
       return EntrySlot(entry);
@@ -215,16 +229,33 @@ class NativeCommandPool {
     // The object the next AllocateSlot returns, if it holds a recycled T
     // (allocating thread only); its lines were prefetched by the last call.
     const T* PeekNextRecycled() const {
-      if (local_.empty() || !EntryConstructed(local_.back())) return nullptr;
-      return std::launder(reinterpret_cast<const T*>(EntrySlot(local_.back())->storage));
+      if (local_busy_.test_and_set(std::memory_order_acquire)) return nullptr;
+      const T* result = nullptr;
+      if (!local_.empty() && EntryConstructed(local_.back())) {
+        result = std::launder(reinterpret_cast<const T*>(EntrySlot(local_.back())->storage));
+      }
+      local_busy_.clear(std::memory_order_release);
+      return result;
     }
     void SetPrefetchLines(uint64_t lines) { prefetch_lines_ = lines; }
     Statistics GetStatistics() const {
       std::lock_guard lock(mutex_);
-      return {slab_count_, live_, slab_count_ * kSlotsPerSlab - live_,
+      const size_t cached = local_cached_.load(std::memory_order_acquire);
+      const size_t active = live_ >= cached ? live_ - cached : 0;
+      return {slab_count_, active, slab_count_ * kSlotsPerSlab - active,
               slab_count_ * sizeof(Slab)};
     }
    private:
+    void EnsureFreeAvailableLocked() {
+      if (!free_.empty()) return;
+      // Nothing changes until allocation succeeds. Empty storage is not a T.
+      Slab* slab = new Slab;
+      slab->next = slabs_;
+      slabs_ = slab;
+      ++slab_count_;
+      free_.reserve(free_.size() + kSlotsPerSlab);
+      for (Slot& slot : slab->slots) free_.push_back(Entry(&slot, false));
+    }
     void* do_allocate(size_t bytes, size_t alignment) override {
       if (bytes != sizeof(T) || alignment != alignof(T)) throw std::bad_alloc();
       bool constructed = false;
@@ -248,6 +279,8 @@ class NativeCommandPool {
       return this == &other;
     }
     mutable std::mutex mutex_;
+    mutable std::atomic_flag local_busy_ = ATOMIC_FLAG_INIT;
+    std::atomic<size_t> local_cached_{0};
     std::vector<uintptr_t> local_;  // Allocator-private free slots (Entry).
     std::vector<uintptr_t> free_;   // Shared, under mutex_.
     Slab* slabs_ = nullptr;
@@ -357,7 +390,7 @@ class NativeCommandRetirer {
  private:
   void Run() {
     std::unique_lock lock(mutex_);
-#if defined(__PROSPERO__)
+#if defined(__PROSPERO__) || defined(__ORBIS__)
     uint64_t applied_mask = 0;
     bool applied_once = false, applied_main_core = false;
 #endif
@@ -367,8 +400,8 @@ class NativeCommandRetirer {
       Batch batch = std::move(pending_.front());
       pending_.pop_front();
       lock.unlock();
-#if defined(__PROSPERO__)
-      // [ps5 port] Recycling writes every command the game's render thread
+#if defined(__PROSPERO__) || defined(__ORBIS__)
+      // [ps5/ps4 port] Recycling writes every command the game's render thread
       // fills next: with Renderer Threads on Together, on the same cluster.
       // (and around the main thread's own core, when Compare turns it off or on)
       if (const uint64_t mask = rex::frame_stats::g_renderer_cpu_mask.load(std::memory_order_relaxed);

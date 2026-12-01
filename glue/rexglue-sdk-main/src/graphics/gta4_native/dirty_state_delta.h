@@ -402,6 +402,28 @@ inline void BuildDirtyStateDeltaUnchecked(const NativeDirtyWords& dirty_words,
                                                delta.dynamic_state_mask);
 }
 
+// Fast-path for producer constant delta capture: builds only VS/PS constant
+// range sets and skips element-mask heap zeroing/allocation for components
+// whose dirty state is tested directly from dirty_words.
+inline void BuildDirtyConstantRangesUnchecked(const NativeDirtyWords& dirty_words,
+                                              const DirtyStateLayout& layout,
+                                              DirtyRangeSet& vertex_ranges,
+                                              DirtyRangeSet& pixel_ranges,
+                                              DirtyDeltaScratch& scratch) {
+  if (layout.vertex_constants.spans.empty()) {
+    vertex_ranges.ranges.clear();
+  } else {
+    dirty_state_delta_internal::BuildRangeSet(dirty_words, layout.vertex_constants, vertex_ranges,
+                                              scratch);
+  }
+  if (layout.pixel_constants.spans.empty()) {
+    pixel_ranges.ranges.clear();
+  } else {
+    dirty_state_delta_internal::BuildRangeSet(dirty_words, layout.pixel_constants, pixel_ranges,
+                                              scratch);
+  }
+}
+
 inline DirtyDeltaBuildResult BuildDirtyStateDelta(const NativeDirtyWords& dirty_words,
                                                   const DirtyStateLayout& layout) {
   DirtyDeltaBuildResult result;
