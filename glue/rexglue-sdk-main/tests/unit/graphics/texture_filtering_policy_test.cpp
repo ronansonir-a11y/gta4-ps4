@@ -50,3 +50,14 @@ TEST_CASE("GTA IV texture filtering preserves title state outside material textu
 
 }  // namespace
 }  // namespace rex::graphics::gta4_native
+
+TEST_CASE("Parsed texture policy matches string policy for all supported modes") {
+  using namespace rex::graphics::gta4_native;
+  const MaterialTextureFilterState state{};
+  for (auto text : {"original", "bilinear", "trilinear", "invalid"}) {
+    for (bool eligible : {false, true}) {
+      CHECK(ApplyMaterialTextureFiltering(state, text, eligible) ==
+            ApplyMaterialTextureFiltering(state, ParseMaterialTextureFilteringMode(text), eligible));
+    }
+  }
+}

@@ -49,6 +49,7 @@ enum class CommandType : uint32_t {
   kRegisterVirtualResource,
   kTemporalUpdate,
   kQueryTemporalUpscaler,
+  kCommandBatch,
 };
 
 enum class ReflectionFamily : uint32_t {
@@ -85,6 +86,12 @@ enum class ShaderStage : uint32_t {
 struct CommandHeader {
   uint32_t size{};
   CommandType type{};
+};
+
+// Followed by count complete state commands, packed without padding.
+struct CommandBatchHeader {
+  CommandHeader header{};
+  uint32_t count = 0;
 };
 
 struct UpdateEnvironmentalDataCommand {

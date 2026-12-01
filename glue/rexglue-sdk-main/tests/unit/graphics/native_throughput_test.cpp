@@ -2,6 +2,7 @@
 #include "graphics/gta4_native/native_triangle_fan.h"
 #include "graphics/gta4_native/native_owned_commands.h"
 #include "graphics/gta4_native/native_pipeline_lookup_memo.h"
+#include "graphics/gta4_native/native_state_batch.h"
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -187,4 +188,34 @@ TEST_CASE("batched command retirement permits concurrent allocation",
   for (auto& worker : workers) worker.join();
   CHECK(pool.GetStatistics().live == 0);
   CHECK(Command::live == 0);
+}
+
+TEST_CASE("Packed state batches validate before coalescing", "[native-batch]") {
+  SetTextureCommand texture{};
+  texture.device = 42;
+  texture.stage = 2;
+  texture.texture = 123;
+  SetIndexBufferCommand index{};
+  index.device = 42;
+  index.buffer = 456;
+  const size_t size = sizeof(CommandBatchHeader) + sizeof(texture) + sizeof(index);
+  std::vector<uint8_t> buffer(size + 1);  // Exercise an unaligned batch address.
+  auto* data = buffer.data() + 1;
+  CommandBatchHeader batch{{uint32_t(size), CommandType::kCommandBatch}, 2};
+  auto store = [&] {
+    std::memcpy(data, &batch, sizeof(batch));
+    std::memcpy(data + sizeof(batch), &texture, sizeof(texture));
+    std::memcpy(data + sizeof(batch) + sizeof(texture), &index, sizeof(index));
+  };
+  store();
+  REQUIRE(ValidateNativeStateBatch({data, size}));
+  CHECK_FALSE(ValidateNativeStateBatch({data, size - 1}));
+  batch.count = 3; store(); CHECK_FALSE(ValidateNativeStateBatch({data, size}));
+  batch.count = 1; store(); CHECK_FALSE(ValidateNativeStateBatch({data, size}));
+  batch.count = 2;
+  texture.stage = kTextureStageCount; store(); CHECK_FALSE(ValidateNativeStateBatch({data, size}));
+  texture.stage = 2; texture.vector_font_id = 4; store(); CHECK_FALSE(ValidateNativeStateBatch({data, size}));
+  texture.vector_font_id = 0; index.device = 0; store(); CHECK_FALSE(ValidateNativeStateBatch({data, size}));
+  index.device = 42; index.header.type = CommandType::kCommandBatch; store();
+  CHECK_FALSE(ValidateNativeStateBatch({data, size}));
 }

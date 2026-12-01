@@ -18,6 +18,7 @@ void Ps4LargeAllocStatus(size_t* live_bytes, size_t* cache_bytes, uint64_t* fail
 #include <android/log.h>
 #include <pthread.h>
 #endif
+#include "native_state_batch.h"
 #include "native_pipeline_stats.h"
 #include "native_gpu_counters.h"
 #include "native_spirv_descriptor_remap.h"
@@ -202,6 +203,11 @@ struct Frame {
 std::mutex mutex;
 Frame frames[2];
 uint32_t next = 0;
+// Recorder-thread scratch populated inline during RecordNativeFrame while each
+// NativeCommand is already in L1D, swapped into frames[] without heap churn.
+std::vector<Entry> recording_commands;
+bool recording_has_3d_draw = false;
+bool recording_populated = false;
 // Ramp mode: draw cap for the next frame that has 3D draws, and the cap each ring frame used.
 std::atomic<uint32_t> ramp_cap{0};
 std::atomic<uint32_t> active_cap{UINT32_MAX};
@@ -300,9 +306,9 @@ REXCVAR_DEFINE_BOOL(gta4_native_fast_legacy_mul, true, "GTA IV/Graphics/Native R
                     "equivalent cheaper form (applies when shaders load)");
 // Same image, ~2% less GPU time at the spawn point; the reordering runs on a
 // background thread (draws keep the title's order until it is ready).
-// [ps5 port] Off there: the GPU is never the limit, and the per-draw lookups,
+// [ps5/ps4 port] Off there: the GPU is never the limit, and the per-draw lookups,
 // copies and queueing cost the recorder, which is.
-REXCVAR_DEFINE_BOOL(gta4_native_vertex_cache_order, !REX_PLATFORM_PS5, "GTA IV/Graphics/Native Renderer",
+REXCVAR_DEFINE_BOOL(gta4_native_vertex_cache_order, !(REX_PLATFORM_PS5 || REX_PLATFORM_PS4), "GTA IV/Graphics/Native Renderer",
                     "Reorder the triangles of order-independent indexed triangle-list draws for "
                     "the GPU vertex cache (once per index range, on a background thread)");
 REXCVAR_DEFINE_BOOL(gta4_native_water_reflection_on_demand, true, "GTA IV/Graphics/Reflections",
@@ -332,7 +338,9 @@ REXCVAR_DEFINE_UINT32(gta4_native_shadow_min_indices, REX_PLATFORM_PS5 ? 300 : 0
 REXCVAR_DEFINE_BOOL(gta4_native_water_occlusion_queries, false, "GTA IV/Graphics/Reflections",
                     "Occlusion queries around scene water draws (diagnostic only: their result "
                     "no longer changes the water reflection)");
-REXCVAR_DEFINE_BOOL(gta4_native_recorder_prefetch, true, "GTA IV/Graphics/Native Renderer",
+// [ps4 port] Off on PS4 Jaguar (8 L1D miss-address buffers): ~20 software
+// prefetches per ~3 KB NativeCommand took ~20% of the recorder command loop.
+REXCVAR_DEFINE_BOOL(gta4_native_recorder_prefetch, !REX_PLATFORM_PS4, "GTA IV/Graphics/Native Renderer",
                     "Prefetch the commands the recorder reaches next (and their state objects)");
 REXCVAR_DEFINE_BOOL(gta4_native_gpu_breadcrumbs, false, "GTA IV/Diagnostics",
                     "Mark each rendering scope's completion on the GPU and log the scope a "
@@ -431,9 +439,9 @@ REXCVAR_DEFINE_UINT32(gta4_native_debug_gpu_attribution, 0, "GTA IV/Graphics/Nat
                       "Measurement only, breaks the image: 1 = scene draws get an empty scissor "
                       "(vertex and state work only), 2 = scene draws bind state but are not issued")
     .range(0, 2);
-// [ps5 port] Off on the PS5: no draw ever merged in hours of logs, and the
+// [ps5/ps4 port] Off on PS5/PS4: no draw ever merged in hours of logs, and the
 // look-ahead compared every indexed draw with the next on the recorder.
-REXCVAR_DEFINE_BOOL(gta4_native_merge_indexed_draws, !REX_PLATFORM_PS5, "GTA IV/Graphics/Native Renderer",
+REXCVAR_DEFINE_BOOL(gta4_native_merge_indexed_draws, !(REX_PLATFORM_PS5 || REX_PLATFORM_PS4), "GTA IV/Graphics/Native Renderer",
                     "Record consecutive indexed triangle-list draws with identical state and "
                     "adjacent index ranges as one draw");
 REXCVAR_DEFINE_DOUBLE(gta4_native_depth_bias_constant_scale, 1.0, "GTA IV/Graphics/Native Renderer",
@@ -4370,6 +4378,256 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
     return false;
   }
 
+  // Cold diagnostic trace envelopes (~1 KB of optional contexts on stack) live
+  // out of line so the hot kTitleCommandAbi / kGpuPassEnvelopeAbi path stays
+  // compact in Jaguar's 32 KB L1I and avoids stack-frame initialization.
+  if (abi_version != kTitleCommandAbi && abi_version != kGpuPassEnvelopeAbi) [[unlikely]] {
+    return SubmitTitleEnvelopeCommand(title_id, abi_version, command, command_size);
+  }
+
+  const void* title_command = command;
+  size_t title_command_size = command_size;
+  uint32_t title_command_abi = abi_version;
+  GpuPassOrigin gpu_pass_origin{};
+  const bool gpu_pass_envelope = abi_version == kGpuPassEnvelopeAbi;
+  if (gpu_pass_envelope) {
+    if (!UnpackGpuPassEnvelope(title_command, title_command_size, title_command_abi,
+                               gpu_pass_origin) ||
+        title_command_abi != kTitleCommandAbi) {
+      return false;
+    }
+  }
+  if (title_command_size < sizeof(CommandHeader)) {
+    return false;
+  }
+
+  const bool profile_transport =
+      CachedDiagnosticsEnabled(rex::diagnostics::Category::kNativeProfiler) &&
+      (g_native_profile_transport_active.load(std::memory_order_acquire) ||
+       g_native_profile_capture_requested.load(std::memory_order_acquire));
+
+  CommandHeader title_header{};
+  std::memcpy(&title_header, title_command, sizeof(title_header));
+  if (title_header.type == CommandType::kCommandBatch) {
+    if (gpu_pass_envelope || title_command_size < sizeof(CommandBatchHeader) ||
+        title_header.size != title_command_size) {
+      return false;
+    }
+    if (!ValidateNativeStateBatch({static_cast<const uint8_t*>(title_command), title_command_size})) {
+      return false;
+    }
+    if (!profile_transport && REXCVAR_GET(gta4_native_coalesce_state_commands)) {
+#if REX_PLATFORM_PS4
+      const uint64_t split_begin = ps4_split::g_enabled ? ps4_split::Tsc() : 0;
+#endif
+      std::unique_lock capture_lock(command_capture_mutex_);
+#if REX_PLATFORM_PS4
+      ps4_split::Scope split_scope(split_begin);
+#endif
+      if (CoalesceStateBatchLocked(static_cast<const uint8_t*>(title_command),
+                                   title_command_size)) {
+        return true;
+      }
+    }
+    // Fallback when coalescing is disabled or profiling is active: submit each
+    // packed subcommand in order through the standard single-command path.
+    CommandBatchHeader batch{};
+    std::memcpy(&batch, title_command, sizeof(batch));
+    const auto* cursor = static_cast<const uint8_t*>(title_command) + sizeof(CommandBatchHeader);
+    size_t remaining = title_command_size - sizeof(CommandBatchHeader);
+    for (uint32_t i = 0; i < batch.count; ++i) {
+      if (remaining < sizeof(CommandHeader)) return false;
+      CommandHeader sub{};
+      std::memcpy(&sub, cursor, sizeof(sub));
+      if (sub.size < sizeof(CommandHeader) || sub.size > remaining) return false;
+      // The batch itself may be unaligned. The single-command path accesses
+      // typed command fields, so give it an aligned local copy.
+      alignas(std::max_align_t) std::array<uint8_t, 256> aligned_command{};
+      if (sub.size > aligned_command.size()) return false;
+      std::memcpy(aligned_command.data(), cursor, sub.size);
+      if (!SubmitTitleCommand(title_id, kTitleCommandAbi, aligned_command.data(), sub.size)) return false;
+      cursor += sub.size;
+      remaining -= sub.size;
+    }
+    return remaining == 0;
+  }
+
+  const uint64_t capture_begin = profile_transport ? profile::CpuTick() : 0;
+#if REX_PLATFORM_PS4
+  const uint64_t split_begin = ps4_split::g_enabled ? ps4_split::Tsc() : 0;
+#endif
+  std::unique_lock capture_lock(command_capture_mutex_);
+#if REX_PLATFORM_PS4
+  ps4_split::Scope split_scope(split_begin);
+#endif
+  const uint64_t capture_acquired = profile_transport ? profile::CpuTick() : 0;
+  ++title_commands_submitted_;
+  if (!profile_transport && REXCVAR_GET(gta4_native_coalesce_state_commands) &&
+      CoalesceStateCommand(title_command, title_command_size)) {
+    ++title_commands_coalesced_;
+    PS4_SPLIT_COUNT(coalesced);
+    return true;
+  }
+  PS4_SPLIT(kOther);
+  if (!profile_transport && title_command_size == sizeof(TemporalCommand) &&
+      title_header.type == CommandType::kTemporalUpdate &&
+      title_header.size == sizeof(TemporalCommand) &&
+      CommandSize(title_header.type) == sizeof(TemporalCommand)) {
+    TemporalCommand temporal_command{};
+    std::memcpy(&temporal_command, title_command, sizeof(temporal_command));
+    if (temporal_command.event == TemporalEvent::kInstance &&
+        CommandDevice(title_header.type, title_command) &&
+        temporal::ValidTemporalCommand(temporal_command)) {
+      temporal_command_capture_.Observe(temporal_command);
+      return true;
+    }
+  }
+  PS4_SPLIT(kAlloc);
+  auto native_command_owner = native_command_pool_.Make();
+  NativeCommand& native_command = *native_command_owner;
+  PS4_SPLIT(kValidate);
+  if (!ValidateAndCopyCommand(title_command, title_command_size, native_command)) {
+    return false;
+  }
+  PS4_SPLIT(kOther);
+#if REX_PLATFORM_PS4
+  split_scope.present_ = native_command.type == CommandType::kPresent;
+#endif
+  if (native_command.type == CommandType::kTemporalUpdate) {
+    TemporalCommand temporal_command{};
+    std::memcpy(&temporal_command, title_command, sizeof(temporal_command));
+    temporal_command_capture_.Observe(temporal_command);
+    if (temporal_command.event == TemporalEvent::kInstance) return true;
+  } else if (native_command.type == CommandType::kDeviceCreated ||
+             native_command.type == CommandType::kDeviceDestroyed) {
+    temporal_command_capture_.Reset();
+  } else if (native_command.type == CommandType::kDrawPrimitive ||
+             native_command.type == CommandType::kDrawPrimitiveUp ||
+             native_command.type == CommandType::kDrawIndexedPrimitive) {
+    native_command.temporal_instance = temporal_command_capture_.Capture(
+        native_command.device_address ? native_command.device_address
+                                      : CommandDevice(native_command.type, title_command));
+  }
+  if (gpu_pass_envelope) native_command.gpu_pass_origin = gpu_pass_origin;
+
+  // [ps5/ps4 port] 64 on PS5 and PS4: halves futex wake syscalls on the game's
+  // render thread (~75 wakes/frame instead of ~150).
+  constexpr size_t kStagedDrawBatch = (REX_PLATFORM_PS5 || REX_PLATFORM_PS4) ? 64 : 32;
+  constexpr size_t kWorkerWakeBatch = kStagedDrawBatch;
+  const bool stageable = native_command.type != CommandType::kPresent &&
+                         native_command.type != CommandType::kDeviceCreated &&
+                         native_command.type != CommandType::kDeviceDestroyed;
+#if REX_PLATFORM_PS5 || REX_PLATFORM_PS4
+  bool release_holds = false;
+  if (native_command.type == CommandType::kPresent) {
+    release_holds = ++hold_window_frames_ >= kHoldFrames;
+    if (release_holds) {
+      hold_window_frames_ = 0;
+      if (++hold_epoch_ == 0) hold_epoch_ = 1;
+    }
+    lean_capture_ = rex::frame_stats::g_lean_capture.load(std::memory_order_relaxed);
+    capture_prefetch_ = lean_capture_ && rex::frame_stats::g_capture_prefetch.load(std::memory_order_relaxed);
+    static const uint64_t kTitleLines = TitleTouchedCommandLines();
+    native_command_pool_.SetPrefetchLines(
+        capture_prefetch_ ? kTitleLines : (REX_PLATFORM_PS4 && lean_capture_ ? 0x3ull : 0));
+    holds_taken_reported_.store(holds_taken_, std::memory_order_relaxed);
+    held_uses_reported_.store(held_uses_, std::memory_order_relaxed);
+  }
+#endif
+  if (!producer_pending_state_.empty()) native_command.pending_state.swap(producer_pending_state_);
+  producer_pending_state_.clear();
+#if REX_PLATFORM_PS5 || REX_PLATFORM_PS4
+  if (capture_prefetch_ && producer_pending_state_.capacity())
+    __builtin_prefetch(producer_pending_state_.data(), 1);
+#endif
+  PS4_SPLIT(kProtect);
+  CollectTextureProtection(native_command);
+  QueueTextureProtection(native_command, true);
+  PS4_SPLIT(kQueue);
+  if (stageable && !profile_transport && REXCVAR_GET(gta4_native_stage_draw_commands)) {
+    staged_draw_commands_.push_back(std::move(native_command_owner));
+    if (staged_draw_commands_.size() < kStagedDrawBatch) {
+      return true;
+    }
+  }
+  bool wake_worker = false;
+  {
+    const uint64_t queue_lock_begin = profile_transport ? profile::CpuTick() : 0;
+    std::unique_lock lock = LockWithSpin(render_mutex_);
+    const uint64_t queue_lock_end = profile_transport ? profile::CpuTick() : 0;
+    producer_waiting_ = render_queue_.size() >= kMaximumQueuedCommands ||
+                        queued_title_presents_ >= MaxQueuedTitlePresents();
+#if REX_PLATFORM_PS5 || REX_PLATFORM_PS4
+    const int64_t producer_wait_begin_ns = producer_waiting_ ? rex::frame_stats::NowNs() : 0;
+#endif
+    PS4_SPLIT(kBackpressure);
+    render_condition_.wait(lock, [this]() {
+      return !render_worker_running_ ||
+             (render_queue_.size() < kMaximumQueuedCommands &&
+              queued_title_presents_ < MaxQueuedTitlePresents());
+    });
+    PS4_SPLIT(kQueue);
+#if REX_PLATFORM_PS5 || REX_PLATFORM_PS4
+    if (producer_wait_begin_ns)
+      rex::frame_stats::NoteTitleSlotWait(
+          uint64_t(rex::frame_stats::NowNs() - producer_wait_begin_ns) / 1000);
+#endif
+    const uint64_t backpressure_end = profile_transport ? profile::CpuTick() : 0;
+    producer_waiting_ = false;
+    if (!render_worker_running_) {
+      return false;
+    }
+    const size_t queued_before = render_queue_.size();
+    PublishStagedDrawCommandsLocked();
+    if (!native_command_owner) {
+      wake_worker = queued_before == 0 ||
+                    (queued_before < kWorkerWakeBatch && render_queue_.size() >= kWorkerWakeBatch);
+    } else {
+      native_command.diagnostic_submit_sequence = ++diagnostic_submit_sequence_;
+      native_command.diagnostic_producer_epoch = diagnostic_producer_epoch_;
+      wake_worker =
+          (queued_before < kWorkerWakeBatch && render_queue_.size() + 1 >= kWorkerWakeBatch) ||
+          title_header.type == CommandType::kPresent ||
+          (queued_before == 0 && !render_queue_.empty()) ||
+          (render_queue_.empty() && !REXCVAR_GET(gta4_native_batched_worker_wake));
+      if (profile_transport) {
+        const uint64_t enqueued = profile::CpuTick();
+        native_command.profile_transport = {enqueued, enqueued - capture_begin,
+                                            capture_acquired - capture_begin,
+                                            queue_lock_end - queue_lock_begin,
+                                            backpressure_end - queue_lock_end};
+      }
+#if REX_PLATFORM_PS5 || REX_PLATFORM_PS4
+      if (native_command.type == CommandType::kPresent && release_holds &&
+          !held_resources_.empty()) {
+        native_command.released_holds.swap(held_resources_);
+      }
+#endif
+      render_queue_.push_back(std::move(native_command_owner));
+      if (title_header.type == CommandType::kPresent) {
+        ++queued_title_presents_;
+        ++diagnostic_producer_epoch_;
+      }
+    }
+  }
+  if (wake_worker) render_condition_.notify_one();
+  PS4_SPLIT(kOther);
+  if (title_header.type == CommandType::kPresent &&
+      REXCVAR_GET(gta4_native_frame_complete_signal) == 2 &&
+      title_command_size >= sizeof(PresentCommand)) {
+    PresentCommand present;
+    std::memcpy(&present, title_command, sizeof(present));
+    SignalGuestFrameComplete(present.device, present.submitted_frame);
+  }
+  return true;
+}
+
+[[gnu::noinline]] bool Gta4NativeGraphicsSystem::SubmitTitleEnvelopeCommand(
+    uint32_t title_id, uint32_t abi_version, const void* command, size_t command_size) {
+  if (title_id != kTitleId || !command || !memory_) {
+    return false;
+  }
+
   const void* title_command = command;
   size_t title_command_size = command_size;
   uint32_t title_command_abi = abi_version;
@@ -4503,7 +4761,7 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
   // [ps5 port] 64 on the PS5: the worker keeps up, so nearly every batch found
   // it asleep, and each wake is a system call on the game's render thread
   // (about 150 a frame in the city at 32).
-  constexpr size_t kStagedDrawBatch = REX_PLATFORM_PS5 ? 64 : 32;
+  constexpr size_t kStagedDrawBatch = (REX_PLATFORM_PS5 || REX_PLATFORM_PS4) ? 64 : 32;
   // The worker sleeps only on an empty queue; wake it per batch and at frame
   // boundaries rather than per command (a futex round trip each).
   constexpr size_t kWorkerWakeBatch = kStagedDrawBatch;
@@ -4533,7 +4791,8 @@ bool Gta4NativeGraphicsSystem::SubmitTitleCommand(uint32_t title_id, uint32_t ab
     lean_capture_ = rex::frame_stats::g_lean_capture.load(std::memory_order_relaxed);
     capture_prefetch_ = lean_capture_ && rex::frame_stats::g_capture_prefetch.load(std::memory_order_relaxed);
     static const uint64_t kTitleLines = TitleTouchedCommandLines();
-    native_command_pool_.SetPrefetchLines(lean_capture_ ? kTitleLines : 0);
+    native_command_pool_.SetPrefetchLines(
+        capture_prefetch_ ? kTitleLines : (REX_PLATFORM_PS4 && lean_capture_ ? 0x3ull : 0));
     holds_taken_reported_.store(holds_taken_, std::memory_order_relaxed);
     held_uses_reported_.store(held_uses_, std::memory_order_relaxed);
   }
@@ -5296,11 +5555,20 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
   } else if (header.type == CommandType::kSetPixelShader ||
              header.type == CommandType::kSetVertexShader) {
     const auto& shader = *static_cast<const SetShaderCommand*>(command);
-    ProducerDeviceShaderState& state = producer_device_shader_states_[shader.device];
+    ProducerDeviceShaderState* state =
+        (shader.device && shader.device == producer_last_shader_device_ &&
+         producer_last_shader_state_)
+            ? producer_last_shader_state_
+            : nullptr;
+    if (!state) {
+      state = &producer_device_shader_states_[shader.device];
+      producer_last_shader_device_ = shader.device;
+      producer_last_shader_state_ = state;
+    }
     if (header.type == CommandType::kSetPixelShader) {
-      state.pixel_shader = shader.shader;
+      state->pixel_shader = shader.shader;
     } else {
-      state.vertex_shader = shader.shader;
+      state->vertex_shader = shader.shader;
     }
   } else if (header.type == CommandType::kReleaseResource) {
     const auto& release = *static_cast<const ReleaseResourceCommand*>(command);
@@ -5457,37 +5725,61 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
                             header.type == CommandType::kDrawPrimitiveUp ||
                             header.type == CommandType::kDrawIndexedPrimitive;
   if (draw_command) PS4_SPLIT_COUNT(draws);
+  const uint32_t captured_device = CommandDevice(header.type, command);
+  native_command.device_address = captured_device;
+  if (header.type == CommandType::kDrawIndexedPrimitive) {
+    const auto& draw = *static_cast<const DrawIndexedPrimitiveCommand*>(command);
+    native_command.inline_draw = {
+        draw.draw_id,
+        draw.primitive_type,
+        draw.index_count,
+        draw.start_index,
+        draw.base_vertex,
+        0,
+        draw.primitive_restart_enabled,
+        draw.primitive_restart_index,
+    };
+  } else if (header.type == CommandType::kDrawPrimitive) {
+    const auto& draw = *static_cast<const DrawPrimitiveCommand*>(command);
+    native_command.inline_draw = {
+        0, draw.primitive_type, draw.vertex_count, draw.start_vertex, 0, 0, 0, 0,
+    };
+  } else if (header.type == CommandType::kDrawPrimitiveUp) {
+    const auto& draw = *static_cast<const DrawPrimitiveUpCommand*>(command);
+    native_command.inline_draw = {
+        0, draw.primitive_type, draw.vertex_count, 0, 0, draw.stride, 0, 0,
+    };
+  }
+
+  std::span<const uint8_t> cached_device_state{};
   if (draw_command || header.type == CommandType::kClear) {
     PS4_SPLIT(kState);
-    const uint32_t device = CommandDevice(header.type, command);
+    const uint32_t device = captured_device;
     const NativeDirtyState* dirty_state = CommandDirtyState(header.type, command);
     const uint8_t* device_memory = memory_->TranslateVirtual<const uint8_t*>(device);
     if (!device_memory) {
       return reject(header.type, "device-state-translation");
     }
     const std::span<const uint8_t> device_state(device_memory, kGuestDeviceSize);
+    cached_device_state = device_state;
 #if REX_PLATFORM_PS5 || REX_PLATFORM_PS4
-    if (draw_command) {
+    if (draw_command && capture_prefetch_) {
       // [ps5 port] What the rest of this capture looks up, fetched now so the
-      // cache misses overlap the constant and state work in between: the
-      // capture-cache sets of the bound vertex and index buffers and of the
-      // textures the current shaders read, and the bound surfaces' objects.
-      // (Prefetches only: nothing here changes what is captured.)
+      // cache misses overlap the constant and state work in between. Gated on
+      // capture_prefetch_ so PS4 Jaguar's 8 L1D miss-address buffers are not
+      // flooded by 20-30 software prefetches per draw.
       const auto prefetch_set = [](const void* set) {
         __builtin_prefetch(set);
         __builtin_prefetch(static_cast<const uint8_t*>(set) + 64);
       };
-      // A buffer's set spans up to three lines (two 56-byte slots); its guest
-      // object (flags, address, size) is read first.
       const auto prefetch_buffer = [&](uint32_t handle) {
-        const auto* set = static_cast<const uint8_t*>(CaptureCacheSet(buffer_capture_cache_, handle));
+        const auto* set =
+            static_cast<const uint8_t*>(CaptureCacheSet(buffer_capture_cache_, handle));
         prefetch_set(set);
         __builtin_prefetch(set + 2 * sizeof(BufferCaptureCacheSlot) - 1);
-        if (capture_prefetch_) {
-          if (const uint8_t* object = memory_->TranslateVirtual<const uint8_t*>(handle)) {
-            __builtin_prefetch(object);
-            __builtin_prefetch(object + kResourceSizeOffset + 3);
-          }
+        if (const uint8_t* object = memory_->TranslateVirtual<const uint8_t*>(handle)) {
+          __builtin_prefetch(object);
+          __builtin_prefetch(object + kResourceSizeOffset + 3);
         }
       };
       for (uint32_t stream = 0; stream < kVertexStreamCount; ++stream) {
@@ -5527,8 +5819,6 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
       const auto half_scene = texture_resources_.find(producer_postfx_half_scene_);
       if (half_scene != texture_resources_.end()) native_command.postfx_half_scene = half_scene->second;
     }
-    // [ps5 port] A view: comparing the std::string with a literal called into
-    // libc (length, compare) three times per draw; this compares sizes first.
     const std::string_view state_transport = REXCVAR_GET(gta4_native_state_transport);
     const bool compare_transport = state_transport == "compare";
     const bool diagnostic_snapshot =
@@ -5569,8 +5859,6 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
         last_device_snapshots_[device] = snapshot;
       }
     }
-    // A new command's snapshot is already empty: without a full snapshot (the
-    // usual case) its cache line is not touched at all.
     if (snapshot) native_command.device_snapshot.storage = std::move(snapshot);
 
     if (draw_command || header.type == CommandType::kClear) {
@@ -5578,29 +5866,51 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
       if (dirty_state) {
         dirty_words = dirty_state->words;
       }
-      // The layout is constexpr: validate it once. The delta and its scratch
-      // are producer members (command_capture_mutex_), reused across draws so
-      // building them no longer allocates eight vectors per draw.
       static const bool dirty_layout_valid =
           ValidateDirtyStateLayout(NativeConstantDirtyLayout()).valid();
       if (!dirty_layout_valid) {
         return reject(header.type, "constant-dirty-layout");
       }
-      DirtyStateDelta& dirty_delta = producer_dirty_delta_;
-      BuildDirtyStateDeltaUnchecked(dirty_words, NativeConstantDirtyLayout(), dirty_delta,
-                                    producer_dirty_scratch_);
 
       bool initialize_constants = false;
       if (device != producer_initialized_constant_device_.load(std::memory_order_relaxed)) {
         std::lock_guard state_lock(device_snapshot_mutex_);
         initialize_constants = !initialized_constant_capture_devices_.contains(device);
       }
-      // Guest execution context is captured on every native draw, independently
-      // of diagnostics, shader names, and worker-side marker playback.
       const bool light_semantic_capture =
           draw_command && RequiresFullLightingConstants(native_command.lighting);
       const bool full_semantic_capture =
           initialize_constants || state_transport == "snapshot" || light_semantic_capture;
+
+      DirtyStateDelta& dirty_delta = producer_dirty_delta_;
+      uint32_t touched_components = 0;
+      bool booleans_dirty = false;
+      if (full_semantic_capture) {
+        // Complete constant snapshot captures all 256 VS + 256 PS constants and
+        // booleans directly; skip scanning 512 bits into DirtyStateDelta ranges.
+        if (dirty_words[0] != 0) {
+          touched_components |= DirtyStateComponentBit(DirtyStateComponent::kVertexConstants);
+        }
+        if ((dirty_words[1] >> 8) != 0) {
+          touched_components |= DirtyStateComponentBit(DirtyStateComponent::kPixelConstants);
+        }
+        booleans_dirty = ((dirty_words[4] >> 56) & 1u) != 0;
+        if (booleans_dirty) {
+          touched_components |= DirtyStateComponentBit(DirtyStateComponent::kBooleanConstants);
+        }
+      } else {
+        BuildDirtyConstantRangesUnchecked(dirty_words, NativeConstantDirtyLayout(),
+                                          dirty_delta.vertex_constant_ranges,
+                                          dirty_delta.pixel_constant_ranges, producer_dirty_scratch_);
+        if (dirty_delta.vertex_constant_ranges.Any())
+          touched_components |= DirtyStateComponentBit(DirtyStateComponent::kVertexConstants);
+        if (dirty_delta.pixel_constant_ranges.Any())
+          touched_components |= DirtyStateComponentBit(DirtyStateComponent::kPixelConstants);
+        booleans_dirty = ((dirty_words[4] >> 56) & 1u) != 0;
+        if (booleans_dirty)
+          touched_components |= DirtyStateComponentBit(DirtyStateComponent::kBooleanConstants);
+      }
+
       const std::span<const uint8_t> vertex_source =
           device_state.subspan(kVertexConstantsOffset, kVertexConstantsSize);
       const std::span<const uint8_t> pixel_source =
@@ -5619,8 +5929,6 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
               : CaptureConstantPayloadDelta(pixel_source, dirty_delta.pixel_constant_ranges,
                                             kNativeConstantGroupBytes,
                                             native_command.shader_constant_delta.pixel_constants);
-      // (only compared by the worker to log a mismatch; the PS4's fast path skips
-      // hashing 8 KB per lighting draw)
 #if REX_PLATFORM_PS4
       if (light_semantic_capture && !REXCVAR_GET(ps4_fast_handoff)) {
 #else
@@ -5635,13 +5943,13 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
         return reject(header.type, "constant-delta-capture");
       }
       native_command.shader_constant_delta.booleans_present =
-          full_semantic_capture || dirty_delta.boolean_constant_mask.Any();
+          full_semantic_capture || booleans_dirty;
       if (native_command.shader_constant_delta.booleans_present) {
         native_command.shader_constant_delta.booleans = {LoadGuestWord(device_state, 0x2780),
                                                          LoadGuestWord(device_state, 0x2790)};
       }
       native_command.shader_constant_delta.compare_snapshot = compare_transport;
-      native_command.dirty_components = dirty_delta.TouchedComponents();
+      native_command.dirty_components = touched_components;
       if (dirty_words[3]) {
         native_command.dirty_components |=
             DirtyStateComponentBit(DirtyStateComponent::kTextureFetchStages) |
@@ -5658,13 +5966,9 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
             DirtyStateComponentBit(DirtyStateComponent::kIntegerConstants);
       }
 #if REX_PLATFORM_PS5 || REX_PLATFORM_PS4
-      // [ps5 port] Lean capture, second stage: the capture-cache sets fetched
-      // at the start are in by now; fetch the held resources they point to
-      // (read by the capture below, after the fixed state is decoded).
       if (draw_command && capture_prefetch_) {
-        const uint32_t device_for_memo = CommandDevice(header.type, command);
         const uint32_t texture_mask =
-            device_for_memo == producer_last_shader_device_ && producer_last_shader_state_ &&
+            device == producer_last_shader_device_ && producer_last_shader_state_ &&
                     producer_last_shader_state_->memo_generation == producer_shader_metadata_generation_
                 ? producer_last_shader_state_->memo_texture_mask
                 : 0;
@@ -5678,11 +5982,16 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
             HashFixedFunctionState(native_command.fixed_function_state);
     }
     for (uint32_t index = 0; index < kRenderTargetCount; ++index) {
-      native_command.snapshot_render_targets[index] = CaptureSurfaceDescriptor(
-          LoadGuestWord(device_state, kRenderTargetOffset + index * sizeof(uint32_t)));
+      const uint32_t rt_handle =
+          LoadGuestWord(device_state, kRenderTargetOffset + index * sizeof(uint32_t));
+      if (rt_handle) {
+        native_command.snapshot_render_targets[index] = CaptureSurfaceDescriptor(rt_handle);
+      }
     }
-    native_command.snapshot_depth_stencil =
-        CaptureSurfaceDescriptor(LoadGuestWord(device_state, kDepthStencilOffset));
+    const uint32_t ds_handle = LoadGuestWord(device_state, kDepthStencilOffset);
+    if (ds_handle) {
+      native_command.snapshot_depth_stencil = CaptureSurfaceDescriptor(ds_handle);
+    }
   }
 
   if (header.type == CommandType::kDrawPrimitiveUp) {
@@ -5697,21 +6006,13 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
       if (!vertex_data) {
         return reject(header.type, "up-payload-translation");
       }
-      // (one copy: resize would zero the bytes first, which in busy streets was
-      // up to 9% of the game's render thread; and into a recycled buffer when
-      // one is big enough, not a new allocation each draw)
       LargeConstantPayloadStash::Reserve(native_command.payload, draw.vertex_data_size);
       native_command.payload.assign(vertex_data, vertex_data + draw.vertex_data_size);
     }
   } else if (header.type == CommandType::kDrawPrimitive ||
              header.type == CommandType::kDrawIndexedPrimitive) {
     PS4_SPLIT(kBuffers);
-    const uint32_t device = CommandDevice(header.type, command);
-    const uint8_t* device_memory = memory_->TranslateVirtual<const uint8_t*>(device);
-    if (!device_memory) {
-      return reject(header.type, "vertex-state-translation");
-    }
-    const std::span<const uint8_t> device_state(device_memory, kGuestDeviceSize);
+    const std::span<const uint8_t> device_state = cached_device_state;
     for (uint32_t stream = 0; stream < kVertexStreamCount; ++stream) {
       const uint32_t handle =
           LoadGuestWord(device_state, kStreamBufferBase + stream * sizeof(uint32_t));
@@ -5737,10 +6038,7 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
   if (header.type == CommandType::kDrawPrimitive || header.type == CommandType::kDrawPrimitiveUp ||
       header.type == CommandType::kDrawIndexedPrimitive) {
     PS4_SPLIT(kTextures);
-    const uint32_t device = CommandDevice(header.type, command);
-    // [ps5 port] Three hash lookups per draw before: the device's shaders and
-    // each shader's metadata. The device's entry and the pair's masks are
-    // kept until a shader is set, registered or released.
+    const uint32_t device = captured_device;
     ProducerDeviceShaderState* producer_state = nullptr;
     if (device && device == producer_last_shader_device_ && producer_last_shader_state_) {
       producer_state = producer_last_shader_state_;
@@ -5788,14 +6086,12 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
       vertex_texture_mask |= state.memo_vertex_texture_mask;
     }
 
-    const uint8_t* device_memory = memory_->TranslateVirtual<const uint8_t*>(device);
-    if (!device_memory) {
-      return reject(header.type, "texture-state-translation");
-    }
-    const std::span<const uint8_t> device_state(device_memory, kGuestDeviceSize);
-    for (uint32_t stage = 0; stage < kShaderTextureCount; ++stage) {
-      if (!(native_command.used_texture_mask & (uint32_t{1} << stage))) {
-        continue;
+    const std::span<const uint8_t> device_state = cached_device_state;
+    uint32_t nonzero_bias_mask = 0;
+    for (uint32_t mask = native_command.used_texture_mask; mask; mask &= mask - 1) {
+      const uint32_t stage = uint32_t(std::countr_zero(mask));
+      if (stage >= kShaderTextureCount) {
+        break;
       }
       xenos::xe_gpu_texture_fetch_t& fetch = native_command.texture_fetches[stage];
       const size_t fetch_offset = kTextureFetchBase + stage * kTextureFetchSize;
@@ -5805,15 +6101,12 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
       fetch.dword_3 = LoadGuestWord(device_state, fetch_offset + sizeof(uint32_t) * 3);
       fetch.dword_4 = LoadGuestWord(device_state, fetch_offset + sizeof(uint32_t) * 4);
       fetch.dword_5 = LoadGuestWord(device_state, fetch_offset + sizeof(uint32_t) * 5);
+      if (fetch.lod_bias != 0) {
+        nonzero_bias_mask |= uint32_t{1} << stage;
+      }
       const uint32_t handle =
           LoadGuestWord(device_state, kTextureHandleBase + stage * sizeof(uint32_t));
       if (!handle) continue;
-      // Small CPU-written vertex-shader textures (vehicle deformation, 128x128
-      // 32_FLOAT) are rewritten in place without an unlock, so the clean cache
-      // would keep the first capture. Mark them dirty once a frame: the full
-      // path recreates the resource only when the bytes changed. Render
-      // targets sampled by vertex shaders (depth, shadow maps) are GPU-owned
-      // and large; re-reading guest memory for them is slow and wrong.
       if ((vertex_texture_mask & (uint32_t{1} << stage)) &&
           REXCVAR_GET(gta4_native_recheck_vertex_textures)) {
         const uint32_t frame = g_native_memory_profile_event_frame.load(std::memory_order_relaxed);
@@ -5855,11 +6148,12 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
       native_command.textures[stage] = CaptureTextureResource(handle, fetch, stage, lean_capture_, &held);
       if (held) native_command.held_resource_mask |= uint64_t(1) << (NativeCommand::kHeldTextureBit + stage);
     }
+    native_command.nonzero_lod_bias_mask = nonzero_bias_mask;
   }
 
   PS4_SPLIT(kState);
   if (draw_command || header.type == CommandType::kClear) {
-    const uint32_t device = CommandDevice(header.type, command);
+    const uint32_t device = captured_device;
     if (device != producer_initialized_constant_device_.load(std::memory_order_relaxed)) {
       std::lock_guard state_lock(device_snapshot_mutex_);
       initialized_constant_capture_devices_.insert(device);
@@ -7465,10 +7759,17 @@ void Gta4NativeGraphicsSystem::BeginModernShaderFrame() {
   const auto filtering = rex::cvar::Query<std::string>("gta4_texture_filtering");
   const auto anisotropy = rex::cvar::Query<std::string>("gta4_anisotropic_filtering");
   if (filtering != active_texture_filtering_) {
-    active_texture_filtering_ = filtering; texture_filtering_trace_pending_ = true;
+    active_texture_filtering_ = filtering;
+    active_texture_filter_mode_ = ParseMaterialTextureFilteringMode(active_texture_filtering_);
+    texture_filtering_trace_pending_ = true;
+    ++sampler_lookup_epoch_;
   }
   if (anisotropy != active_anisotropic_filtering_) {
-    active_anisotropic_filtering_ = anisotropy; anisotropic_filtering_trace_pending_ = true;
+    active_anisotropic_filtering_ = anisotropy;
+    active_anisotropic_filter_mode_ =
+        ParseMaterialAnisotropicFilteringMode(active_anisotropic_filtering_);
+    anisotropic_filtering_trace_pending_ = true;
+    ++sampler_lookup_epoch_;
   }
   // Registry queries share the writers' mutex. Do not read the raw Boolean
   // CVar storage concurrently with the frontend, or acquire it for every draw.
@@ -7541,12 +7842,19 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
   rex::frame_stats::FollowRendererCpuMask(worker_cpu_mask_applied_, rex::frame_stats::RendererRole::kWorker);
 #endif
 #if REX_PLATFORM_PS5 || REX_PLATFORM_PS4
-  // [ps4 port] The PS5's lean capture (holds, prefetches) on the PS4 too.
+  // [ps4 port] Lean capture (holds) on PS4 too; software prefetch chains stay
+  // off on PS4 Jaguar (8 L1D miss-address buffers) unless A/B comparing.
   rex::frame_stats::g_lean_capture.store(REXCVAR_GET(ps5_lean_capture) != "off",
                                          std::memory_order_relaxed);
   rex::frame_stats::g_lean_capture_compare.store(REXCVAR_GET(ps5_lean_capture) == "compare",
                                                  std::memory_order_relaxed);
+#if REX_PLATFORM_PS4
+  rex::frame_stats::g_capture_prefetch.store(false, std::memory_order_relaxed);
 #endif
+#endif
+  assembly_compact_frame_.reserve(2048);
+  current_frame_compact_.reserve(2048);
+  worker_ring_dedupe_.ReserveBuckets(2048);
   std::vector<std::pair<RenderPhase, uint32_t>> render_phase_stack;
   uint64_t startup_texture_lock_count = 0;
   bool startup_present_follows_texture_lock_flush = false;
@@ -7746,10 +8054,60 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
           bound.last_pixel = pixel;
         }
       }
+      NativeCommand* raw_command = owner.get();
+      const bool is_draw = raw_command->type == CommandType::kDrawPrimitive ||
+                           raw_command->type == CommandType::kDrawPrimitiveUp ||
+                           raw_command->type == CommandType::kDrawIndexedPrimitive;
+      CompactFrameCommand compact{
+          .command = raw_command,
+          .draw_id = raw_command->inline_draw.draw_id,
+          .type = raw_command->type,
+          .trace_flags = raw_command->trace_flags,
+          .flags = uint8_t((raw_command->bindings_prepared
+                                ? CompactFrameCommand::kFlagBindingsPrepared
+                                : 0u) |
+                           (is_draw ? CompactFrameCommand::kFlagDrawCommand : 0u)),
+          .stride = uint16_t(std::min<uint32_t>(raw_command->inline_draw.stride, UINT16_MAX)),
+          .device_address = raw_command->device_address,
+          .nonzero_lod_bias_mask = raw_command->nonzero_lod_bias_mask,
+          .primitive_type = raw_command->inline_draw.primitive_type,
+          .count = raw_command->inline_draw.count,
+          .start = raw_command->inline_draw.start,
+          .base_vertex_index = raw_command->inline_draw.base_vertex_index,
+          .primitive_restart_enabled = raw_command->inline_draw.primitive_restart_enabled,
+          .primitive_restart_index = raw_command->inline_draw.primitive_restart_index,
+          .resolve_swap = raw_command->resolve_swap,
+      };
       assembly_frame_.push_back(std::move(owner));
+      assembly_compact_frame_.push_back(compact);
     } else {
       if (protect) AddProtectedTextureGenerations(*owner, frame_texture_protection_);
+      NativeCommand* raw_command = owner.get();
+      const bool is_draw = raw_command->type == CommandType::kDrawPrimitive ||
+                           raw_command->type == CommandType::kDrawPrimitiveUp ||
+                           raw_command->type == CommandType::kDrawIndexedPrimitive;
+      CompactFrameCommand compact{
+          .command = raw_command,
+          .draw_id = raw_command->inline_draw.draw_id,
+          .type = raw_command->type,
+          .trace_flags = raw_command->trace_flags,
+          .flags = uint8_t((raw_command->bindings_prepared
+                                ? CompactFrameCommand::kFlagBindingsPrepared
+                                : 0u) |
+                           (is_draw ? CompactFrameCommand::kFlagDrawCommand : 0u)),
+          .stride = uint16_t(std::min<uint32_t>(raw_command->inline_draw.stride, UINT16_MAX)),
+          .device_address = raw_command->device_address,
+          .nonzero_lod_bias_mask = raw_command->nonzero_lod_bias_mask,
+          .primitive_type = raw_command->inline_draw.primitive_type,
+          .count = raw_command->inline_draw.count,
+          .start = raw_command->inline_draw.start,
+          .base_vertex_index = raw_command->inline_draw.base_vertex_index,
+          .primitive_restart_enabled = raw_command->inline_draw.primitive_restart_enabled,
+          .primitive_restart_index = raw_command->inline_draw.primitive_restart_index,
+          .resolve_swap = raw_command->resolve_swap,
+      };
       current_frame_.push_back(std::move(owner));
+      current_frame_compact_.push_back(compact);
     }
   };
   while (true) {
@@ -8061,8 +8419,7 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
         } else {
           // Preserve command order: earlier draws may create their image only
           // when this batch is recorded. Snapshot image identities there.
-          AddProtectedTextureGenerations(command, frame_texture_protection_);
-          current_frame_.push_back(std::move(command_owner));
+          retain_assembled(command_owner, true);
         }
         if (command.released_texture_generation) {
           pending_texture_release_generations_.insert(command.released_texture_generation);
@@ -8794,6 +9151,7 @@ void Gta4NativeGraphicsSystem::SwapAssemblyFrame() {
   // Only while the recorder is idle: current_frame_ and its protection belong
   // to the recorder otherwise.
   current_frame_.swap(assembly_frame_);
+  current_frame_compact_.swap(assembly_compact_frame_);
   frame_has_temporal_updates_ = assembly_has_temporal_updates_;
   assembly_has_temporal_updates_ = false;
   frame_constant_bound_ = std::move(assembly_constant_bound_);
@@ -8951,9 +9309,18 @@ bool Gta4NativeGraphicsSystem::CoalesceStateCommand(const void* command, size_t 
     case CommandType::kSetPixelShader:
     case CommandType::kSetVertexShader: {
       const auto& shader = *static_cast<const SetShaderCommand*>(command);
-      ProducerDeviceShaderState& state = producer_device_shader_states_[shader.device];
-      if (header.type == CommandType::kSetPixelShader) state.pixel_shader = shader.shader;
-      else state.vertex_shader = shader.shader;
+      ProducerDeviceShaderState* state =
+          (shader.device && shader.device == producer_last_shader_device_ &&
+           producer_last_shader_state_)
+              ? producer_last_shader_state_
+              : nullptr;
+      if (!state) {
+        state = &producer_device_shader_states_[shader.device];
+        producer_last_shader_device_ = shader.device;
+        producer_last_shader_state_ = state;
+      }
+      if (header.type == CommandType::kSetPixelShader) state->pixel_shader = shader.shader;
+      else state->vertex_shader = shader.shader;
       break;
     }
     default:
@@ -8967,45 +9334,101 @@ bool Gta4NativeGraphicsSystem::CoalesceStateCommand(const void* command, size_t 
   return true;
 }
 
+bool Gta4NativeGraphicsSystem::CoalesceStateBatchLocked(const uint8_t* bytes, size_t size) {
+  CommandBatchHeader batch{};
+  std::memcpy(&batch, bytes, sizeof(batch));
+  const uint8_t* payload_begin = bytes + sizeof(CommandBatchHeader);
+  const size_t payload_size = size - sizeof(CommandBatchHeader);
+  size_t cursor = 0;
+
+  // Apply producer-side shader/font metadata side effects and append the whole
+  // packed subcommand stream into producer_pending_state_ in a single memcpy.
+  cursor = 0;
+  for (uint32_t i = 0; i < batch.count; ++i) {
+    CommandHeader sub{};
+    std::memcpy(&sub, payload_begin + cursor, sizeof(sub));
+    if (sub.type == CommandType::kSetTexture) {
+      SetTextureCommand set_texture{};
+      std::memcpy(&set_texture, payload_begin + cursor, sizeof(set_texture));
+      if (set_texture.texture && set_texture.vector_font_id) {
+        RegisterVectorFontTexture(set_texture.texture, set_texture.vector_font_id);
+      }
+    } else if (sub.type == CommandType::kSetPixelShader ||
+               sub.type == CommandType::kSetVertexShader) {
+      SetShaderCommand shader{};
+      std::memcpy(&shader, payload_begin + cursor, sizeof(shader));
+      ProducerDeviceShaderState* state =
+          (shader.device && shader.device == producer_last_shader_device_ &&
+           producer_last_shader_state_)
+              ? producer_last_shader_state_
+              : nullptr;
+      if (!state) {
+        state = &producer_device_shader_states_[shader.device];
+        producer_last_shader_device_ = shader.device;
+        producer_last_shader_state_ = state;
+      }
+      if (sub.type == CommandType::kSetPixelShader) state->pixel_shader = shader.shader;
+      else state->vertex_shader = shader.shader;
+    }
+    cursor += sub.size;
+  }
+
+  if (producer_pending_state_.capacity() < producer_pending_state_.size() + payload_size) {
+    producer_pending_state_.reserve(
+        std::max<size_t>(512, (producer_pending_state_.size() + payload_size) * 2));
+  }
+  producer_pending_state_.insert(producer_pending_state_.end(), payload_begin,
+                                 payload_begin + payload_size);
+  title_commands_submitted_ += batch.count;
+  title_commands_coalesced_ += batch.count;
+#if REX_PLATFORM_PS4
+  if (ps4_split::g_on) {
+    ps4_split::g_window.coalesced += batch.count;
+  }
+#endif
+  return true;
+}
+
 void Gta4NativeGraphicsSystem::ApplyStateCommandBytes(CommandType type, const uint8_t* bytes) {
   switch (type) {
     case CommandType::kSetRenderState: {
-      // The title has already committed render-state values to its packed
-      // device fields. Draw capture decodes those authoritative fields, so no
-      // duplicate host map is required here. Fixed state is already part of
-      // the pipeline lookup context: a no-op must not fork the immutable
-      // resource snapshot and discard its valid pipeline memo.
       return;
     }
     case CommandType::kSetPixelShader:
     case CommandType::kSetVertexShader: {
       SetShaderCommand shader;
       std::memcpy(&shader, bytes, sizeof(shader));
-      const auto stage=type==CommandType::kSetPixelShader ? ShaderStage::kPixel : ShaderStage::kVertex;
-      const auto* resolved=FindRegisteredShader(shader.shader,stage);
-      if ((stage==ShaderStage::kPixel && pipeline_state_.pixel_shader==shader.shader &&
-           pipeline_state_.pixel_shader_resource==resolved) ||
-          (stage==ShaderStage::kVertex && pipeline_state_.vertex_shader==shader.shader &&
-           pipeline_state_.vertex_shader_resource==resolved)) return;
+      const auto stage =
+          type == CommandType::kSetPixelShader ? ShaderStage::kPixel : ShaderStage::kVertex;
+      const auto* resolved = FindRegisteredShader(shader.shader, stage);
+      if ((stage == ShaderStage::kPixel && pipeline_state_.pixel_shader == shader.shader &&
+           pipeline_state_.pixel_shader_resource == resolved) ||
+          (stage == ShaderStage::kVertex && pipeline_state_.vertex_shader == shader.shader &&
+           pipeline_state_.vertex_shader_resource == resolved)) {
+        return;
+      }
       if (type == CommandType::kSetPixelShader) {
         pipeline_state_.pixel_shader = shader.shader;
-        pipeline_state_.pixel_shader_resource =
-            FindRegisteredShader(shader.shader, ShaderStage::kPixel);
+        pipeline_state_.pixel_shader_resource = resolved;
       } else {
         pipeline_state_.vertex_shader = shader.shader;
-        pipeline_state_.vertex_shader_resource =
-            FindRegisteredShader(shader.shader, ShaderStage::kVertex);
+        pipeline_state_.vertex_shader_resource = resolved;
       }
       break;
     }
     case CommandType::kSetVertexDeclaration: {
       SetVertexDeclarationCommand declaration;
       std::memcpy(&declaration, bytes, sizeof(declaration));
-      pipeline_state_.vertex_declaration = declaration.declaration;
       auto declaration_resource = vertex_declarations_.find(declaration.declaration);
-      pipeline_state_.vertex_declaration_resource =
+      std::shared_ptr<const NativeVertexDeclaration> resolved_decl =
           declaration_resource != vertex_declarations_.end() ? declaration_resource->second
                                                              : nullptr;
+      if (pipeline_state_.vertex_declaration == declaration.declaration &&
+          pipeline_state_.vertex_declaration_resource == resolved_decl) {
+        return;
+      }
+      pipeline_state_.vertex_declaration = declaration.declaration;
+      pipeline_state_.vertex_declaration_resource = resolved_decl;
       break;
     }
     case CommandType::kSetTexture: {
@@ -10995,8 +11418,11 @@ bool Gta4NativeGraphicsSystem::ResetFrameConstantArena(uint32_t slot, uint64_t c
       !ResetImmutableBindings(arena)) {
     return false;
   }
+  arena.shared_versions.ReserveBuckets(2048);
+  arena.immutable_bindings.ReserveBuckets(2048);
   arena.next_shared_identity = 1;
   arena.last_shared_identity = 0;
+  arena.last_shared_allocation = {};
   arena.storage.write_offset = 0;
   arena.uploads.BeginFrame();
   return true;
@@ -18485,6 +18911,7 @@ void Gta4NativeGraphicsSystem::ExecuteResolveSwap(PlannedResolveSwap& swap) {
       submission_tracker_ ? submission_tracker_->GetCurrentSubmission() : uint64_t(0));
   StageNativeTextureFlightResources(texture);
   MarkNativeSurfaceImageUsed(surface);
+  BumpSurfaceLookupEpoch();
   swap.executed = true;
 }
 
@@ -18508,6 +18935,7 @@ void Gta4NativeGraphicsSystem::UndoPlannedResolveSwaps() {
   std::erase_if(planned_resolve_swaps_, [](const PlannedResolveSwap& swap) { return !swap.executed; });
   prepared_texture_views_.clear();
   prepared_surface_views_.clear();
+  BumpSurfaceLookupEpoch();
 }
 
 void Gta4NativeGraphicsSystem::RetireNativeTextureDescriptor(NativeTextureImage& image) {
@@ -20540,6 +20968,56 @@ Gta4NativeGraphicsSystem::NativeSampler* Gta4NativeGraphicsSystem::GetOrCreateSa
     return nullptr;
   }
 
+  const bool vector_font =
+      image && image->source && image->source->vector_font_replacement;
+  const uint32_t dword_5_sampler =
+      (fetch.dword_5 & 0xFFFu) | ((fetch.dword_5 & ~0xFFFu) ? 0x1000u : 0u);
+  uint32_t image_props = 0;
+  bool can_use_memo = !anisotropic_filtering_trace_pending_ &&
+                      !texture_filtering_trace_pending_ &&
+                      !(vector_font && ShouldTraceVectorFonts());
+  if (image) {
+    const uint32_t fmt_u32 = uint32_t(image->format);
+    if (fmt_u32 <= 0xFFFFu && image->mip_levels <= 63u) {
+      image_props = 1u |
+                    (image->aspect == VK_IMAGE_ASPECT_COLOR_BIT ? (1u << 1) : 0u) |
+                    (image->is_reflection ? (1u << 2) : 0u) |
+                    (image->source ? (1u << 3) : 0u) |
+                    (image->source && image->source->gpu_produced ? (1u << 4) : 0u) |
+                    (vector_font ? (1u << 5) : 0u) |
+                    (image->mip_levels << 8) |
+                    (fmt_u32 << 16);
+    } else {
+      can_use_memo = false;
+    }
+  } else {
+    image_props = (fetch.dword_1 & 0x3Fu) << 16;
+  }
+
+  SamplerLookupMemoSlot* memo_slot = nullptr;
+  if (can_use_memo) {
+    uint64_t h = (uint64_t(fetch.dword_0) | (uint64_t(fetch.dword_2) << 32)) *
+                 0x9E3779B97F4A7C15ull;
+    h ^= (uint64_t(fetch.dword_3) | (uint64_t(fetch.dword_4) << 32)) *
+         0xBF58476D1CE4E5B9ull;
+    h ^= (uint64_t(dword_5_sampler) | (uint64_t(image_props) << 32)) *
+         0x94D049BB133111EBull;
+    memo_slot = &sampler_lookup_memo_[(h ^ (h >> 32)) & 0xFFu];
+    if (memo_slot->epoch == sampler_lookup_epoch_ &&
+        memo_slot->dword_0 == fetch.dword_0 &&
+        memo_slot->dword_2 == fetch.dword_2 &&
+        memo_slot->dword_3 == fetch.dword_3 &&
+        memo_slot->dword_4 == fetch.dword_4 &&
+        memo_slot->dword_5_sampler == dword_5_sampler &&
+        memo_slot->image_props == image_props &&
+        memo_slot->sampler_index < native_samplers_.size()) {
+      if (effective_key) {
+        *effective_key = memo_slot->resolved_key;
+      }
+      return &native_samplers_[memo_slot->sampler_index];
+    }
+  }
+
   auto normalize_clamp = [vulkan_device](xenos::ClampMode mode) {
     if (mode == xenos::ClampMode::kClampToHalfway) {
       return xenos::ClampMode::kClampToEdge;
@@ -20576,9 +21054,6 @@ Gta4NativeGraphicsSystem::NativeSampler* Gta4NativeGraphicsSystem::GetOrCreateSa
                              xenos::ClampModeUsesBorder(key.clamp_w)
                          ? fetch.border_color
                          : xenos::BorderColor::k_ABGR_Black;
-  // Guest bias is supplied per fetch by the shader, including on devices that
-  // cannot implement sampler bias (Apple GPU families before Apple10). Keeping
-  // the hardware bias zero also prevents applying it twice on other devices.
   key.lod_bias = 0;
   texture_util::GetSubresourcesFromFetchConstant(fetch, nullptr, nullptr, nullptr, nullptr, nullptr,
                                                  &key.mip_min_level, &key.mip_max_level);
@@ -20590,16 +21065,27 @@ Gta4NativeGraphicsSystem::NativeSampler* Gta4NativeGraphicsSystem::GetOrCreateSa
   if (sampled_format == VK_FORMAT_UNDEFINED) {
     return nullptr;
   }
-  const VkFormatProperties format_properties = GetNativeFormatProperties(sampled_format);
-  if (image && image->source && image->source->vector_font_replacement) {
+  bool supports_linear_filter = false;
+  const uint32_t fmt_idx = uint32_t(sampled_format);
+  if (fmt_idx < format_linear_filter_cache_.size() && format_linear_filter_cache_[fmt_idx] != 0) {
+    supports_linear_filter = (format_linear_filter_cache_[fmt_idx] == 2u);
+  } else {
+    const VkFormatProperties format_properties = GetNativeFormatProperties(sampled_format);
+    supports_linear_filter =
+        (format_properties.optimalTilingFeatures &
+         VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+    if (fmt_idx < format_linear_filter_cache_.size()) {
+      format_linear_filter_cache_[fmt_idx] = supports_linear_filter ? 2u : 1u;
+    }
+  }
+  if (vector_font) {
     key.min_filter = xenos::TextureFilter::kLinear;
     key.mag_filter = xenos::TextureFilter::kLinear;
     key.mip_filter = xenos::TextureFilter::kLinear;
     key.mip_min_level = 0;
     key.mip_max_level = image->mip_levels - 1;
   }
-  if (!(format_properties.optimalTilingFeatures &
-        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) {
+  if (!supports_linear_filter) {
     key.min_filter = xenos::TextureFilter::kPoint;
     key.mag_filter = xenos::TextureFilter::kPoint;
     key.mip_filter = key.mip_filter == xenos::TextureFilter::kBaseMap
@@ -20614,8 +21100,7 @@ Gta4NativeGraphicsSystem::NativeSampler* Gta4NativeGraphicsSystem::GetOrCreateSa
     key.mip_max_level = std::min(std::max(key.mip_min_level, key.mip_max_level), maximum_image_mip);
   }
 
-  if (image && image->source && image->source->vector_font_replacement &&
-      ShouldTraceVectorFonts()) {
+  if (vector_font && ShouldTraceVectorFonts()) {
     static std::atomic<uint64_t> font_sampler_trace_count{0};
     const uint64_t trace = ++font_sampler_trace_count;
     if (trace <= 96) {
@@ -20635,23 +21120,20 @@ Gta4NativeGraphicsSystem::NativeSampler* Gta4NativeGraphicsSystem::GetOrCreateSa
   const bool material_filter_eligible =
       image && image->aspect == VK_IMAGE_ASPECT_COLOR_BIT && image->mip_levels > 1 &&
       !image->is_reflection && image->source && !image->source->gpu_produced &&
-      !image->source->vector_font_replacement && key.mip_filter != xenos::TextureFilter::kBaseMap &&
-      (format_properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
-  const std::string& texture_filtering = active_texture_filtering_;
+      !vector_font && key.mip_filter != xenos::TextureFilter::kBaseMap &&
+      supports_linear_filter;
 
   const MaterialTextureFilterState effective_texture_filtering =
       ApplyMaterialTextureFiltering({key.min_filter, key.mag_filter, key.mip_filter},
-                                    texture_filtering, material_filter_eligible);
+                                    active_texture_filter_mode_, material_filter_eligible);
   key.min_filter = effective_texture_filtering.min_filter;
   key.mag_filter = effective_texture_filtering.mag_filter;
   key.mip_filter = effective_texture_filtering.mip_filter;
 
-  const std::string& anisotropic_filtering = active_anisotropic_filtering_;
-
   const MaterialAnisotropicFilterState effective_anisotropic_filtering =
       ApplyMaterialAnisotropicFiltering(
-          {key.min_filter, key.mag_filter, key.mip_filter, key.aniso_filter}, anisotropic_filtering,
-          material_filter_eligible);
+          {key.min_filter, key.mag_filter, key.mip_filter, key.aniso_filter},
+          active_anisotropic_filter_mode_, material_filter_eligible);
   key.min_filter = effective_anisotropic_filtering.min_filter;
   key.mag_filter = effective_anisotropic_filtering.mag_filter;
   key.mip_filter = effective_anisotropic_filtering.mip_filter;
@@ -20671,7 +21153,7 @@ Gta4NativeGraphicsSystem::NativeSampler* Gta4NativeGraphicsSystem::GetOrCreateSa
     REXLOG_INFO(
         "gta4-native-filtering: applied anisotropy={} frame={} handle={:08X} generation={} "
         "effective={} device-max={:.1f}x",
-        anisotropic_filtering, active_texture_frame_, image->source->handle,
+        active_anisotropic_filtering_, active_texture_frame_, image->source->handle,
         image->source->generation, uint32_t(key.aniso_filter),
         vulkan_device->properties().maxSamplerAnisotropy);
     anisotropic_filtering_trace_pending_ = false;
@@ -20680,9 +21162,9 @@ Gta4NativeGraphicsSystem::NativeSampler* Gta4NativeGraphicsSystem::GetOrCreateSa
     REXLOG_INFO(
         "gta4-native-filtering: applied texture={} frame={} handle={:08X} generation={} "
         "min={} mag={} mip={} aniso={}",
-        texture_filtering, active_texture_frame_, image->source->handle, image->source->generation,
-        uint32_t(key.min_filter), uint32_t(key.mag_filter), uint32_t(key.mip_filter),
-        uint32_t(key.aniso_filter));
+        active_texture_filtering_, active_texture_frame_, image->source->handle,
+        image->source->generation, uint32_t(key.min_filter), uint32_t(key.mag_filter),
+        uint32_t(key.mip_filter), uint32_t(key.aniso_filter));
     texture_filtering_trace_pending_ = false;
   }
 
@@ -20713,8 +21195,12 @@ Gta4NativeGraphicsSystem::NativeSampler* Gta4NativeGraphicsSystem::GetOrCreateSa
   sampler_info.maxLod = float(key.mip_max_level);
   if (key.aniso_filter != xenos::AnisoFilter::kDisabled) {
     sampler_info.anisotropyEnable = VK_TRUE;
+    const uint32_t aniso_shift =
+        uint32_t(int32_t(key.aniso_filter) - int32_t(xenos::AnisoFilter::kMax_1_1));
     const float requested_anisotropy =
-        std::ldexp(1.0f, int32_t(key.aniso_filter) - int32_t(xenos::AnisoFilter::kMax_1_1));
+        aniso_shift < 8u ? float(1u << aniso_shift)
+                         : std::ldexp(1.0f, int32_t(key.aniso_filter) -
+                                                int32_t(xenos::AnisoFilter::kMax_1_1));
     sampler_info.maxAnisotropy =
         std::min(requested_anisotropy, vulkan_device->properties().maxSamplerAnisotropy);
     sampler_info.minFilter = VK_FILTER_LINEAR;
@@ -20725,9 +21211,26 @@ Gta4NativeGraphicsSystem::NativeSampler* Gta4NativeGraphicsSystem::GetOrCreateSa
                                  ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
                                  : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
 
+  const auto store_memo = [&](size_t resolved_index) {
+    if (memo_slot && resolved_index <= UINT32_MAX) {
+      *memo_slot = {
+          .epoch = sampler_lookup_epoch_,
+          .dword_0 = fetch.dword_0,
+          .dword_2 = fetch.dword_2,
+          .dword_3 = fetch.dword_3,
+          .dword_4 = fetch.dword_4,
+          .dword_5_sampler = dword_5_sampler,
+          .image_props = image_props,
+          .sampler_index = uint32_t(resolved_index),
+          .resolved_key = key,
+      };
+    }
+  };
+
   const NativeSamplerCacheKey cache_key = NativeSamplerCacheKey::FromCreateInfo(sampler_info);
   if (const auto existing = native_sampler_indices_.find(cache_key);
       existing != native_sampler_indices_.end()) {
+    store_memo(existing->second);
     return &native_samplers_[existing->second];
   }
   if (!CanAllocateNativeCachedSampler(native_samplers_.size(),
@@ -20757,9 +21260,11 @@ Gta4NativeGraphicsSystem::NativeSampler* Gta4NativeGraphicsSystem::GetOrCreateSa
     return nullptr;
   }
   native_samplers_.push_back(std::move(native_sampler));
-  native_sampler_indices_.emplace(cache_key, native_samplers_.size() - 1);
+  const size_t created_index = native_samplers_.size() - 1;
+  native_sampler_indices_.emplace(cache_key, created_index);
+  store_memo(created_index);
   RecordNativeMemoryLifecycle(memory::ResourceKind::kSampler, memory::LifecycleAction::kCreate,
-                              memory::LifecycleReason::kCacheMiss, native_samplers_.size() - 1, 0,
+                              memory::LifecycleReason::kCacheMiss, created_index, 0,
                               0, sizeof(NativeSampler), sizeof(NativeSampler), 0,
                               active_texture_frame_);
   return &native_samplers_.back();
@@ -20998,6 +21503,7 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
   // whose advertised shader-readable layout has never been established.
   const auto finish_uploads = MakeScopeExit([&] { FlushTextureUploads(command_buffer, upload_batch); });
   if (!prepared_texture_images_.ResetGeneration()) return false;
+  prepared_texture_images_.ReserveBuckets(2048);
   const auto clear_image_lookup = MakeScopeExit([&] {
     const bool reset = prepared_texture_images_.ResetGeneration(); assert_true(reset);
   });
@@ -21977,6 +22483,7 @@ bool Gta4NativeGraphicsSystem::ResetImmutableBindings(NativeFrameConstantArena& 
 
 void Gta4NativeGraphicsSystem::ClearNativeFrameCommands() {
   native_command_pool_.SetRecycling(REXCVAR_GET(gta4_native_recycle_commands));
+  current_frame_compact_.clear();
   if (REXCVAR_GET(gta4_native_async_command_retire)) {
     command_retirer_.Retire(current_frame_.TakeAll());
   } else {
@@ -23055,6 +23562,38 @@ bool Gta4NativeGraphicsSystem::ResolveRenderingTarget(const NativeCommand& comma
   const NativeAttachmentUsage usage = GetRenderingTargetUsage(command);
   const uint32_t requested_colors = usage.color_attachment_mask;
   const bool requested_depth = usage.depth_stencil_aspects != 0;
+  const uint64_t current_surface_epoch = surface_lookup_epoch_.load(std::memory_order_acquire);
+  if (resolve_rendering_target_memo_.valid &&
+      resolve_rendering_target_memo_.epoch == current_surface_epoch &&
+      resolve_rendering_target_memo_.usage_color_attachment_mask == usage.color_attachment_mask &&
+      resolve_rendering_target_memo_.usage_color_write_mask == usage.color_write_mask &&
+      resolve_rendering_target_memo_.usage_depth_stencil_aspects == usage.depth_stencil_aspects &&
+      resolve_rendering_target_memo_.presenter_view == presenter_view &&
+      resolve_rendering_target_memo_.presenter_width == presenter_width &&
+      resolve_rendering_target_memo_.presenter_height == presenter_height) {
+    const bool same_surfaces =
+        (resolve_rendering_target_memo_.state_ptr == &state &&
+         resolve_rendering_target_memo_.state_version == state.version) ||
+        (SurfaceDescriptorsEqual(resolve_rendering_target_memo_.depth_stencil,
+                                 state.depth_stencil) &&
+         std::equal(resolve_rendering_target_memo_.render_targets.begin(),
+                    resolve_rendering_target_memo_.render_targets.end(),
+                    state.render_targets.begin(), SurfaceDescriptorsEqual));
+    if (same_surfaces) {
+      target = resolve_rendering_target_memo_.target;
+      for (uint32_t index = 0; index < kRenderTargetCount; ++index) {
+        if (NativeSurfaceImage* color_img = target.color_surfaces[index]) {
+          MarkNativeSurfaceImageUsed(*color_img);
+          target.color_views[index] = color_img->resource.view;
+        }
+      }
+      if (NativeSurfaceImage* depth_img = target.depth_surface) {
+        MarkNativeSurfaceImageUsed(*depth_img);
+        target.depth_view = depth_img->resource.view;
+      }
+      return true;
+    }
+  }
   auto reject = [this, &state, &target, presenter_view, presenter_width,
                  presenter_height](const char* reason) {
     if (!CachedDiagnosticsEnabled(rex::diagnostics::Category::kNativeTrace) &&
@@ -23301,7 +23840,25 @@ bool Gta4NativeGraphicsSystem::ResolveRenderingTarget(const NativeCommand& comma
     }
   }
   target.depth_stencil_attachment_active = requested_depth && target.depth_surface;
-  return (target.width && target.height) || reject("zero-target-dimensions");
+  if (!target.width || !target.height) {
+    return reject("zero-target-dimensions");
+  }
+  resolve_rendering_target_memo_ = {
+      .valid = true,
+      .epoch = surface_lookup_epoch_.load(std::memory_order_acquire),
+      .state_ptr = &state,
+      .state_version = state.version,
+      .render_targets = state.render_targets,
+      .depth_stencil = state.depth_stencil,
+      .usage_color_attachment_mask = usage.color_attachment_mask,
+      .usage_color_write_mask = usage.color_write_mask,
+      .usage_depth_stencil_aspects = usage.depth_stencil_aspects,
+      .presenter_view = presenter_view,
+      .presenter_width = presenter_width,
+      .presenter_height = presenter_height,
+      .target = target,
+  };
+  return true;
 }
 
 NativeAttachmentUsage Gta4NativeGraphicsSystem::GetRenderingTargetUsage(
@@ -25125,21 +25682,36 @@ bool Gta4NativeGraphicsSystem::BindCommonDrawState(
       ? pixel_shader->used_texture_mask | pixel_shader->override_used_texture_mask : 0;
   uint32_t bias_stages = command.used_texture_mask | vertex_textures | pixel_textures;
   if (!REXCVAR_GET(gta4_native_sampled_stage_biases)) bias_stages = (1u << kShaderTextureCount) - 1;
-  for (uint32_t mask = bias_stages; mask; mask &= mask - 1) {
-    const uint32_t stage = uint32_t(std::countr_zero(mask));
-    if (stage >= kShaderTextureCount) break;
-    const auto& texture = command.textures[stage];
-    const bool material = target.temporal_jitter && texture && texture->mip_levels.size() > 1 &&
-        texture->info.dimension == xenos::DataDimension::k2DOrStacked && !texture->gpu_produced &&
-        !texture->virtual_lifetime && !texture->vector_font_replacement &&
-        (command.used_texture_mask & (1u << stage)) && !(vertex_textures & (1u << stage));
-    const float bias = NativeSamplerLodBias(command.texture_fetches[stage].lod_bias,
-        vulkan_device->properties().maxSamplerLodBias) +
-        temporal::ReconstructionMipBias(temporal_configuration_, material);
-    // Bias is applied in translated SampleBias instructions, so its effective
-    // value belongs to this shared-constant key, not the zero-bias VkSampler.
-    shared_key.sampler_lod_bias_bits[stage] = std::bit_cast<uint32_t>(std::clamp(bias,
-        -vulkan_device->properties().maxSamplerLodBias, vulkan_device->properties().maxSamplerLodBias));
+  // Fast path (>98% of draws): when temporal jitter is inactive and no used
+  // stage has a non-zero guest LOD bias, every stage's effective bias is 0.0f
+  // (+0.0f == 0u), so skip touching command.textures (416 B) and
+  // command.texture_fetches (624 B) completely on the recorder thread.
+  if (target.temporal_jitter) {
+    const float max_lod_bias = vulkan_device->properties().maxSamplerLodBias;
+    for (uint32_t mask = bias_stages; mask; mask &= mask - 1) {
+      const uint32_t stage = uint32_t(std::countr_zero(mask));
+      if (stage >= kShaderTextureCount) break;
+      const auto& texture = command.textures[stage];
+      const bool material =
+          texture && texture->mip_levels.size() > 1 &&
+          texture->info.dimension == xenos::DataDimension::k2DOrStacked &&
+          !texture->gpu_produced && !texture->virtual_lifetime &&
+          !texture->vector_font_replacement &&
+          (command.used_texture_mask & (1u << stage)) && !(vertex_textures & (1u << stage));
+      const float bias = NativeSamplerLodBias(command.texture_fetches[stage].lod_bias, max_lod_bias) +
+                         temporal::ReconstructionMipBias(temporal_configuration_, material);
+      shared_key.sampler_lod_bias_bits[stage] =
+          std::bit_cast<uint32_t>(std::clamp(bias, -max_lod_bias, max_lod_bias));
+    }
+  } else if (const uint32_t active_bias_mask = bias_stages & command.nonzero_lod_bias_mask) {
+    const float max_lod_bias = vulkan_device->properties().maxSamplerLodBias;
+    for (uint32_t mask = active_bias_mask; mask; mask &= mask - 1) {
+      const uint32_t stage = uint32_t(std::countr_zero(mask));
+      if (stage >= kShaderTextureCount) break;
+      const float bias = NativeSamplerLodBias(command.texture_fetches[stage].lod_bias, max_lod_bias);
+      shared_key.sampler_lod_bias_bits[stage] =
+          std::bit_cast<uint32_t>(std::clamp(bias, -max_lod_bias, max_lod_bias));
+    }
   }
   shared_key.cached_descriptor_epoch = command.cached_descriptor_epoch;
   if (modern_shader_frame_.settings().enabled && !fusion_tone_lut_.buffer) {
@@ -25150,9 +25722,10 @@ bool Gta4NativeGraphicsSystem::BindCommonDrawState(
     range.size = VK_WHOLE_SIZE;
     if (vulkan_device->functions().vkFlushMappedMemoryRanges(vulkan_device->device(), 1, &range) != VK_SUCCESS) {
       for (auto& buffer : fusion_cloud_buffers_) DestroyNativeUploadBuffer(buffer);
-  fusion_cloud_buffers_.clear(); fusion_cloud_ready_ = false;
-  fusion_cloud_buffer_index_ = UINT32_MAX;
-  DestroyNativeUploadBuffer(fusion_tone_lut_);
+      fusion_cloud_buffers_.clear();
+      fusion_cloud_ready_ = false;
+      fusion_cloud_buffer_index_ = UINT32_MAX;
+      DestroyNativeUploadBuffer(fusion_tone_lut_);
       return fail_common_state(__LINE__);
     }
   }
@@ -25170,7 +25743,8 @@ bool Gta4NativeGraphicsSystem::BindCommonDrawState(
   shared_key.environmental_data_hash = command.environmental_data_hash;
   shared_key.environmental_sequence =
       command.environmental_data ? command.environmental_data->source_sequence : 0;
-  shared_key.device = CommandDevice(command.type, command.bytes.data());
+  shared_key.device = command.device_address ? command.device_address
+                                             : CommandDevice(command.type, command.bytes.data());
   shared_key.descriptor_copy = command.descriptor_copy;
   shared_key.descriptor_page = command.descriptor_page;
   shared_key.width = width;
@@ -25181,13 +25755,8 @@ bool Gta4NativeGraphicsSystem::BindCommonDrawState(
   shared_key.alpha_reference_bits =
       std::bit_cast<uint32_t>(command.fixed_function_state.alpha_reference);
   shared_key.alpha_to_mask = command.fixed_function_state.alpha_to_mask;
-  // F6 mode 1 is an authored scene-linear HDR intermediate. Applying the
-  // final guest UNORM target's clamp here would destroy highlight information
-  // before temporal reconstruction and the unchanged tone-map tail.
   shared_key.color_output_mask = command.temporal_composite_mode == 1 ? 0 : target.color_attachment_mask;
   for (uint32_t i = 0; i < kNativeColorOutputTargetCount; ++i) {
-    // +28 is the packed color-output word, not just an EDRAM address.
-    // Use this draw's immutable binding, not the image owner's later descriptor.
     if ((shared_key.color_output_mask & (1u << i)) != 0)
       shared_key.color_output_info[i] = command.pipeline_state->render_targets[i].address;
   }
@@ -25204,98 +25773,120 @@ bool Gta4NativeGraphicsSystem::BindCommonDrawState(
     return fail_common_state(__LINE__);
   }
   NativeFrameConstantArena& constant_arena = frame_constant_arenas_[active_frame_slot_];
-  uint64_t remembered_identity = 0;
-  uint64_t* shared_identity = nullptr;
-  if (constant_arena.last_shared_identity && REXCVAR_GET(gta4_native_shared_key_memo) &&
+  const bool use_shared_memo = REXCVAR_GET(gta4_native_shared_key_memo);
+  bool resolved_shared_allocation = false;
+  if (use_shared_memo && constant_arena.last_shared_identity &&
+      !constant_arena.compare_upload_bytes &&
+      constant_arena.last_shared_allocation.buffer != VK_NULL_HANDLE &&
       shared_key == constant_arena.last_shared_key) {
-    remembered_identity = constant_arena.last_shared_identity;
-    shared_identity = &remembered_identity;
-  } else {
-    shared_identity = constant_arena.shared_versions.Find(shared_key);
+    shared_constants_allocation = constant_arena.last_shared_allocation;
+    resolved_shared_allocation = true;
   }
-  if (!shared_identity) {
-    if (!constant_arena.next_shared_identity ||
-        constant_arena.next_shared_identity == std::numeric_limits<uint64_t>::max()) {
-      return fail_common_state(__LINE__);
+  if (!resolved_shared_allocation) {
+    SharedConstantArenaValue* shared_entry = constant_arena.shared_versions.Find(shared_key);
+    if (!shared_entry) {
+      if (!constant_arena.next_shared_identity ||
+          constant_arena.next_shared_identity == std::numeric_limits<uint64_t>::max()) {
+        return fail_common_state(__LINE__);
+      }
+      const uint64_t next_identity = constant_arena.next_shared_identity++;
+      const auto insertion =
+          constant_arena.shared_versions.Insert(shared_key, {next_identity, {}});
+      if (!insertion || !insertion.inserted) {
+        return fail_common_state(__LINE__);
+      }
+      shared_entry = insertion.value;
     }
-    const uint64_t next_identity = constant_arena.next_shared_identity++;
-    const auto insertion = constant_arena.shared_versions.Insert(shared_key, next_identity);
-    if (!insertion || !insertion.inserted) {
-      return fail_common_state(__LINE__);
+    if (!constant_arena.compare_upload_bytes &&
+        shared_entry->allocation.buffer != VK_NULL_HANDLE) {
+      shared_constants_allocation = shared_entry->allocation;
+    } else if (!FindFrameConstantBuffer(NativeConstantBufferKind::kShared, shared_entry->identity,
+                                        shared_constants_allocation)) {
+      NativeSharedConstants shared_constants{};
+      shared_constants.modern_effects = BuildModernEffectConstants(
+          shared_key.modern_effects_enabled, shared_key.tone_lut_address,
+          command.environmental_data.get());
+      shared_constants.modern_effects.reserved = shared_key.water_reflection;
+      shared_constants.modern_effects.viewport[0] =
+          requested_viewport_x * float(width) / float(logical_width);
+      shared_constants.modern_effects.viewport[1] =
+          requested_viewport_y * float(height) / float(logical_height);
+      shared_constants.modern_effects.viewport[2] =
+          requested_viewport_width * float(width) / float(logical_width);
+      shared_constants.modern_effects.viewport[3] =
+          requested_viewport_height * float(height) / float(logical_height);
+      shared_constants.modern_effects.depth_range[0] =
+          std::clamp(requested_min_depth, 0.0f, 1.0f);
+      shared_constants.modern_effects.depth_range[1] =
+          std::clamp(requested_max_depth, 0.0f, 1.0f);
+      shared_constants.modern_effects.cloud_mask_address = shared_key.cloud_mask_address;
+      shared_constants.modern_effects.cloud_mask_width = shared_key.cloud_mask_width;
+      shared_constants.modern_effects.cloud_mask_height = shared_key.cloud_mask_height;
+      shared_constants.split_postfx_applied = float(shared_key.split_postfx_applied);
+      for (uint32_t i = 0; i < kNativeColorOutputTargetCount; ++i) {
+        shared_constants.color_output[i] = NativeColorOutput(
+            shared_key.color_output_info[i], (shared_key.color_output_mask & (1u << i)) != 0);
+      }
+      std::memcpy(shared_constants.texture_2d_indices, shared_key.texture_descriptor_indices.data(),
+                  sizeof(shared_constants.texture_2d_indices));
+      std::memcpy(shared_constants.texture_2d_array_indices,
+                  shared_key.texture_descriptor_indices.data(),
+                  sizeof(shared_constants.texture_2d_array_indices));
+      std::memcpy(shared_constants.texture_3d_indices, shared_key.texture_descriptor_indices.data(),
+                  sizeof(shared_constants.texture_3d_indices));
+      std::memcpy(shared_constants.texture_cube_indices,
+                  shared_key.texture_descriptor_indices.data(),
+                  sizeof(shared_constants.texture_cube_indices));
+      std::memcpy(shared_constants.sampler_indices, shared_key.sampler_descriptor_indices.data(),
+                  sizeof(shared_constants.sampler_indices));
+      std::memcpy(shared_constants.sampler_lod_bias, shared_key.sampler_lod_bias_bits.data(),
+                  sizeof(shared_constants.sampler_lod_bias));
+      for (uint32_t component = 0; component < std::size(shared_constants.clip_plane);
+           ++component) {
+        shared_constants.clip_plane[component] =
+            std::bit_cast<float>(command.fixed_function_state.clip_plane_bits[component]);
+      }
+      shared_constants.clip_plane_enabled =
+          (command.fixed_function_state.user_clip_plane_enable_mask & 1u) != 0;
+      shared_constants.alpha_threshold = command.fixed_function_state.alpha_reference;
+      shared_constants.alpha_to_mask = command.fixed_function_state.alpha_to_mask;
+      shared_constants.alpha_to_mask_sample_count = uint32_t(samples);
+      shared_constants.booleans = PackNativeShaderBooleans(vertex_booleans, pixel_booleans);
+      shared_constants.half_pixel_offset_x = 1.0f / static_cast<float>(logical_width);
+      shared_constants.half_pixel_offset_y = -1.0f / static_cast<float>(logical_height);
+      const FragmentCoordinateScale fragment_coordinate_scale =
+          CalculateFragmentCoordinateScale(logical_width, logical_height, width, height);
+      shared_constants.fragment_coordinate_scale_x = fragment_coordinate_scale.x;
+      shared_constants.fragment_coordinate_scale_y = fragment_coordinate_scale.y;
+      shared_constants.motion_blur_time_scale =
+          MotionBlurTimeScale(command.environmental_data.get());
+      if (command.environmental_data) {
+        const EnvironmentalDataV2& environment = *command.environmental_data;
+        shared_constants.environmental_valid_fields = environment.valid_fields;
+        shared_constants.fog_parameters[0] = environment.fog_density;
+        shared_constants.fog_parameters[1] = environment.fog_height_falloff;
+        shared_constants.fog_parameters[2] = environment.fog_altitude_tweak;
+        shared_constants.fog_parameters[3] = environment.fog_power;
+        std::copy(environment.camera_position.begin(), environment.camera_position.end(),
+                  shared_constants.camera_position);
+        std::copy(environment.view_inverse_matrix.begin(), environment.view_inverse_matrix.end(),
+                  shared_constants.view_inverse_matrix);
+        shared_constants.projection_scale[0] = environment.projection_matrix[0];
+        shared_constants.projection_scale[1] = environment.projection_matrix[5];
+      }
+      const std::span<const uint8_t> shared_bytes(
+          reinterpret_cast<const uint8_t*>(&shared_constants), sizeof(shared_constants));
+      if (!GetOrCreateFrameConstantBuffer(NativeConstantBufferKind::kShared, shared_entry->identity,
+                                          shared_bytes, false, shared_constants_allocation)) {
+        return fail_common_state(__LINE__);
+      }
+      shared_entry->allocation = shared_constants_allocation;
+    } else {
+      shared_entry->allocation = shared_constants_allocation;
     }
-    shared_identity = insertion.value;
-  }
-  if (shared_identity != &remembered_identity) {
     constant_arena.last_shared_key = shared_key;
-    constant_arena.last_shared_identity = *shared_identity;
-  }
-  if (!FindFrameConstantBuffer(NativeConstantBufferKind::kShared, *shared_identity,
-                               shared_constants_allocation)) {
-    NativeSharedConstants shared_constants{};
-    shared_constants.modern_effects = BuildModernEffectConstants(
-        shared_key.modern_effects_enabled, shared_key.tone_lut_address, command.environmental_data.get());
-    shared_constants.modern_effects.reserved = shared_key.water_reflection;
-    shared_constants.modern_effects.viewport[0] = requested_viewport_x * float(width) / float(logical_width);
-    shared_constants.modern_effects.viewport[1] = requested_viewport_y * float(height) / float(logical_height);
-    shared_constants.modern_effects.viewport[2] = requested_viewport_width * float(width) / float(logical_width);
-    shared_constants.modern_effects.viewport[3] = requested_viewport_height * float(height) / float(logical_height);
-    shared_constants.modern_effects.depth_range[0] = std::clamp(requested_min_depth, 0.0f, 1.0f);
-    shared_constants.modern_effects.depth_range[1] = std::clamp(requested_max_depth, 0.0f, 1.0f);
-    shared_constants.modern_effects.cloud_mask_address = shared_key.cloud_mask_address;
-    shared_constants.modern_effects.cloud_mask_width = shared_key.cloud_mask_width;
-    shared_constants.modern_effects.cloud_mask_height = shared_key.cloud_mask_height;
-    shared_constants.split_postfx_applied = float(shared_key.split_postfx_applied);
-    for (uint32_t i = 0; i < kNativeColorOutputTargetCount; ++i) {
-      shared_constants.color_output[i] = NativeColorOutput(
-          shared_key.color_output_info[i], (shared_key.color_output_mask & (1u << i)) != 0);
-    }
-    for (uint32_t stage = 0; stage < kShaderTextureCount; ++stage) {
-      shared_constants.texture_2d_indices[stage] = command.texture_descriptor_indices[stage];
-      shared_constants.texture_2d_array_indices[stage] = command.texture_descriptor_indices[stage];
-      shared_constants.texture_3d_indices[stage] = command.texture_descriptor_indices[stage];
-      shared_constants.texture_cube_indices[stage] = command.texture_descriptor_indices[stage];
-      shared_constants.sampler_indices[stage] = command.sampler_descriptor_indices[stage];
-      shared_constants.sampler_lod_bias[stage] =
-          std::bit_cast<float>(shared_key.sampler_lod_bias_bits[stage]);
-    }
-    for (uint32_t component = 0; component < std::size(shared_constants.clip_plane);
-         ++component) {
-      shared_constants.clip_plane[component] =
-          std::bit_cast<float>(command.fixed_function_state.clip_plane_bits[component]);
-    }
-    shared_constants.clip_plane_enabled =
-        (command.fixed_function_state.user_clip_plane_enable_mask & 1u) != 0;
-    shared_constants.alpha_threshold = command.fixed_function_state.alpha_reference;
-    shared_constants.alpha_to_mask = command.fixed_function_state.alpha_to_mask;
-    shared_constants.alpha_to_mask_sample_count = uint32_t(samples);
-    shared_constants.booleans = PackNativeShaderBooleans(vertex_booleans, pixel_booleans);
-    shared_constants.half_pixel_offset_x = 1.0f / static_cast<float>(logical_width);
-    shared_constants.half_pixel_offset_y = -1.0f / static_cast<float>(logical_height);
-    const FragmentCoordinateScale fragment_coordinate_scale =
-        CalculateFragmentCoordinateScale(logical_width, logical_height, width, height);
-    shared_constants.fragment_coordinate_scale_x = fragment_coordinate_scale.x;
-    shared_constants.fragment_coordinate_scale_y = fragment_coordinate_scale.y;
-    shared_constants.motion_blur_time_scale = MotionBlurTimeScale(command.environmental_data.get());
-    if (command.environmental_data) {
-      const EnvironmentalDataV2& environment = *command.environmental_data;
-      shared_constants.environmental_valid_fields = environment.valid_fields;
-      shared_constants.fog_parameters[0] = environment.fog_density;
-      shared_constants.fog_parameters[1] = environment.fog_height_falloff;
-      shared_constants.fog_parameters[2] = environment.fog_altitude_tweak;
-      shared_constants.fog_parameters[3] = environment.fog_power;
-      std::copy(environment.camera_position.begin(), environment.camera_position.end(),
-                shared_constants.camera_position);
-      std::copy(environment.view_inverse_matrix.begin(), environment.view_inverse_matrix.end(),
-                shared_constants.view_inverse_matrix);
-      shared_constants.projection_scale[0] = environment.projection_matrix[0];
-      shared_constants.projection_scale[1] = environment.projection_matrix[5];
-    }
-    const std::span<const uint8_t> shared_bytes(reinterpret_cast<const uint8_t*>(&shared_constants),
-                                                sizeof(shared_constants));
-    if (!GetOrCreateFrameConstantBuffer(NativeConstantBufferKind::kShared, *shared_identity,
-                                        shared_bytes, false, shared_constants_allocation)) {
-      return fail_common_state(__LINE__);
-    }
+    constant_arena.last_shared_identity = shared_entry->identity;
+    constant_arena.last_shared_allocation = shared_constants_allocation;
   }
 
   static const bool trace_glass_output = [] {
@@ -25363,40 +25954,71 @@ bool Gta4NativeGraphicsSystem::BindCommonDrawState(
                                 draw_pipeline_layout, 0, kDescriptorSetCount,
                                 draw_descriptor_sets.data(), 0, nullptr); });
   }
-  const float viewport_scale_x = logical_width ? float(width) / float(logical_width) : 1.0f;
-  const float viewport_scale_y = logical_height ? float(height) / float(logical_height) : 1.0f;
-  const NativeViewportSelection viewport_selection = SelectNativeViewport(
-      {requested_viewport_x, requested_viewport_y, requested_viewport_width,
-       requested_viewport_height, requested_min_depth, requested_max_depth},
-      viewport_scale_x, viewport_scale_y, width, height,
-      vulkan_provider->vulkan_device()->properties());
-  const VkViewport& viewport = viewport_selection.viewport;
+  const bool debug_empty_scissor = REXCVAR_GET(gta4_native_debug_gpu_attribution) == 1;
+  VkViewport viewport{};
+  VkRect2D scissor{};
+  if (viewport_scissor_compute_memo_.valid &&
+      viewport_scissor_compute_memo_.debug_gpu_attr == debug_empty_scissor &&
+      viewport_scissor_compute_memo_.target_width == width &&
+      viewport_scissor_compute_memo_.target_height == height &&
+      viewport_scissor_compute_memo_.logical_width == logical_width &&
+      viewport_scissor_compute_memo_.logical_height == logical_height &&
+      viewport_scissor_compute_memo_.viewport_bits == fixed.viewport_bits &&
+      viewport_scissor_compute_memo_.scissor == fixed.scissor) {
+    viewport = viewport_scissor_compute_memo_.computed_viewport;
+    scissor = viewport_scissor_compute_memo_.computed_scissor;
+  } else {
+    const float viewport_scale_x = logical_width ? float(width) / float(logical_width) : 1.0f;
+    const float viewport_scale_y = logical_height ? float(height) / float(logical_height) : 1.0f;
+    const NativeViewportSelection viewport_selection = SelectNativeViewport(
+        {requested_viewport_x, requested_viewport_y, requested_viewport_width,
+         requested_viewport_height, requested_min_depth, requested_max_depth},
+        viewport_scale_x, viewport_scale_y, width, height,
+        vulkan_provider->vulkan_device()->properties());
+    viewport = viewport_selection.viewport;
+    const int32_t logical_left =
+        std::clamp(fixed.scissor[0], int32_t(0), int32_t(logical_width));
+    const int32_t logical_top =
+        std::clamp(fixed.scissor[1], int32_t(0), int32_t(logical_height));
+    const int32_t logical_right =
+        std::clamp(fixed.scissor[2], logical_left, int32_t(logical_width));
+    const int32_t logical_bottom =
+        std::clamp(fixed.scissor[3], logical_top, int32_t(logical_height));
+    const int32_t left = (logical_width == width)
+                             ? logical_left
+                             : ScaleCoordinateFloor(logical_left, logical_width, width);
+    const int32_t top = (logical_height == height)
+                            ? logical_top
+                            : ScaleCoordinateFloor(logical_top, logical_height, height);
+    const int32_t right = (logical_width == width)
+                              ? logical_right
+                              : ScaleCoordinateCeil(logical_right, logical_width, width);
+    const int32_t bottom = (logical_height == height)
+                               ? logical_bottom
+                               : ScaleCoordinateCeil(logical_bottom, logical_height, height);
+    scissor.offset = {left, top};
+    scissor.extent = {uint32_t(right - left), uint32_t(bottom - top)};
+    if (viewport_selection.empty || debug_empty_scissor) {
+      scissor = {};
+    }
+    viewport_scissor_compute_memo_ = {
+        .valid = true,
+        .debug_gpu_attr = debug_empty_scissor,
+        .target_width = width,
+        .target_height = height,
+        .logical_width = logical_width,
+        .logical_height = logical_height,
+        .viewport_bits = fixed.viewport_bits,
+        .scissor = fixed.scissor,
+        .computed_viewport = viewport,
+        .computed_scissor = scissor,
+    };
+  }
   if (native_draw_state_cache_.UpdateViewport(
           {std::bit_cast<uint32_t>(viewport.x), std::bit_cast<uint32_t>(viewport.y),
            std::bit_cast<uint32_t>(viewport.width), std::bit_cast<uint32_t>(viewport.height),
            std::bit_cast<uint32_t>(viewport.minDepth), std::bit_cast<uint32_t>(viewport.maxDepth)})) {
     profile::CpuCall(profile::CpuOp::kDriverDynamic, [&] { return dfn.vkCmdSetViewport(command_buffer, 0, 1, &viewport); });
-  }
-  VkRect2D scissor{};
-  // GTA IV's XDK setters already intersect the D3D scissor and viewport and
-  // write the final PA_SC_WINDOW_SCISSOR rectangle. Replay that authoritative
-  // hardware result instead of rebuilding the intersection from API shadows.
-  const int32_t logical_left =
-      std::clamp(fixed.scissor[0], int32_t(0), int32_t(logical_width));
-  const int32_t logical_top =
-      std::clamp(fixed.scissor[1], int32_t(0), int32_t(logical_height));
-  const int32_t logical_right =
-      std::clamp(fixed.scissor[2], logical_left, int32_t(logical_width));
-  const int32_t logical_bottom =
-      std::clamp(fixed.scissor[3], logical_top, int32_t(logical_height));
-  const int32_t left = ScaleCoordinateFloor(logical_left, logical_width, width);
-  const int32_t top = ScaleCoordinateFloor(logical_top, logical_height, height);
-  const int32_t right = ScaleCoordinateCeil(logical_right, logical_width, width);
-  const int32_t bottom = ScaleCoordinateCeil(logical_bottom, logical_height, height);
-  scissor.offset = {left, top};
-  scissor.extent = {uint32_t(right - left), uint32_t(bottom - top)};
-  if (viewport_selection.empty || REXCVAR_GET(gta4_native_debug_gpu_attribution) == 1) {
-    scissor = {};
   }
   if (native_draw_state_cache_.UpdateScissor(
           {scissor.offset.x, scissor.offset.y, scissor.extent.width, scissor.extent.height})) {
@@ -25433,13 +26055,20 @@ bool Gta4NativeGraphicsSystem::BindCommonDrawState(
       }
     }
   }
-  const float depth_bias_constant =
-      std::bit_cast<float>(fixed.depth_bias_bits) * draw_util::kD3D10PolygonOffsetFactorFloat24 *
-      float(REXCVAR_GET(gta4_native_depth_bias_constant_scale));
-  const float depth_bias_slope = std::bit_cast<float>(fixed.slope_scaled_depth_bias_bits) *
-                                 xenos::kPolygonOffsetScaleSubpixelUnit *
-                                 NativeResolutionDepthBiasScale(viewport_scale_x, viewport_scale_y) *
-                                 float(REXCVAR_GET(gta4_native_depth_bias_slope_scale));
+  float depth_bias_constant = 0.0f;
+  float depth_bias_slope = 0.0f;
+  if ((fixed.depth_bias_bits & 0x7FFFFFFFu) != 0 ||
+      (fixed.slope_scaled_depth_bias_bits & 0x7FFFFFFFu) != 0) {
+    const float viewport_scale_x = logical_width ? float(width) / float(logical_width) : 1.0f;
+    const float viewport_scale_y = logical_height ? float(height) / float(logical_height) : 1.0f;
+    depth_bias_constant =
+        std::bit_cast<float>(fixed.depth_bias_bits) * draw_util::kD3D10PolygonOffsetFactorFloat24 *
+        float(REXCVAR_GET(gta4_native_depth_bias_constant_scale));
+    depth_bias_slope = std::bit_cast<float>(fixed.slope_scaled_depth_bias_bits) *
+                       xenos::kPolygonOffsetScaleSubpixelUnit *
+                       NativeResolutionDepthBiasScale(viewport_scale_x, viewport_scale_y) *
+                       float(REXCVAR_GET(gta4_native_depth_bias_slope_scale));
+  }
   if (native_draw_state_cache_.UpdateDepthBias(
           {std::bit_cast<uint32_t>(depth_bias_constant), std::bit_cast<uint32_t>(0.0f),
            std::bit_cast<uint32_t>(depth_bias_slope)})) {
@@ -26213,7 +26842,14 @@ bool Gta4NativeGraphicsSystem::RecordPrimitive(VkCommandBuffer command_buffer,
     return fail("command-state");
   }
   DrawPrimitiveCommand draw{};
-  std::memcpy(&draw, command.bytes.data(), sizeof(draw));
+  if (command.device_address) {
+    draw.device = command.device_address;
+    draw.primitive_type = command.inline_draw.primitive_type;
+    draw.start_vertex = command.inline_draw.start;
+    draw.vertex_count = command.inline_draw.count;
+  } else {
+    std::memcpy(&draw, command.bytes.data(), sizeof(draw));
+  }
   if (!draw.vertex_count) {
     return fail("zero-count");
   }
@@ -26356,10 +26992,18 @@ bool Gta4NativeGraphicsSystem::RecordIndexedPrimitive(VkCommandBuffer command_bu
   if (!command.pipeline_state || !command.index_buffer || !command.shader_state) {
     return fail("command-state-or-index");
   }
-  // [ps5 port] Only the fields before draw_id are read here: copy those (the
-  // payload's first cache line), not its dirty state and lighting behind them.
   DrawIndexedPrimitiveCommand draw{};
-  std::memcpy(&draw, command.bytes.data(), offsetof(DrawIndexedPrimitiveCommand, draw_id));
+  if (command.device_address) {
+    draw.device = command.device_address;
+    draw.primitive_type = command.inline_draw.primitive_type;
+    draw.base_vertex = command.inline_draw.base_vertex_index;
+    draw.start_index = command.inline_draw.start;
+    draw.index_count = command.inline_draw.count;
+    draw.primitive_restart_enabled = command.inline_draw.primitive_restart_enabled;
+    draw.primitive_restart_index = command.inline_draw.primitive_restart_index;
+  } else {
+    std::memcpy(&draw, command.bytes.data(), offsetof(DrawIndexedPrimitiveCommand, draw_id));
+  }
   if (indexed_merge_count_override_) draw.index_count = indexed_merge_count_override_;
   if (!draw.index_count) {
     return fail("zero-index-count");
@@ -31656,6 +32300,10 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
     const std::shared_ptr<const EnvironmentalDataV2>& environmental_data, bool hdr_output,
     float hdr_headroom, bool& presenter_transfer_written, bool& presenter_written,
     bool trace_stages, uint32_t trace_sequence, bool force_content_probe) {
+#if REX_PLATFORM_PS4
+  // A prior recording may have failed before queue submission.
+  ps4_frame_ring::recording_populated = false;
+#endif
   const profile::CpuPhaseScope profile_phase(profile::CpuPhase::kRecording);
   const profile::CpuScope profile_scope(profile::CpuOp::kRecordFrame);
 
@@ -33294,10 +33942,8 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
            depth.width >= 512 && depth.width == depth.height;
   };
 #if REX_PLATFORM_PS5 || REX_PLATFORM_PS4
-  // (PS4: every 150 frames, ~6 s, as a warning)
-  if (submitted_frame % (REX_PLATFORM_PS4 ? 150 : 600) == (REX_PLATFORM_PS4 ? 75 : 300)) {
-    // [ps5 port] Which passes the frame's draws are in, every ~20 s: every
-    // draw costs about the same on all three threads.
+  // (PS4: every 900 frames, ~30 s, to avoid per-6s UART/log I/O stalls on recorder)
+  if (submitted_frame % (REX_PLATFORM_PS4 ? 900 : 600) == (REX_PLATFORM_PS4 ? 450 : 300)) {
     uint32_t total = 0, shadow = 0, water = 0, environment = 0, small_shadow = 0;
     for (const NativeCommand& scan : current_frame_) {
       if (scan.type != CommandType::kDrawPrimitive && scan.type != CommandType::kDrawPrimitiveUp &&
@@ -33307,11 +33953,18 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       const performance::GpuRange range = performance_range_for_command(scan);
       if (range == performance::GpuRange::kRetailWarpShadow || shadow_map_draw(scan)) {
         ++shadow;
-        if (scan.type == CommandType::kDrawIndexedPrimitive &&
-            scan.bytes.size() >= sizeof(DrawIndexedPrimitiveCommand)) {
-          DrawIndexedPrimitiveCommand draw{};
-          std::memcpy(&draw, scan.bytes.data(), sizeof(draw));
-          if (draw.index_count < 300) ++small_shadow;
+        if (scan.type == CommandType::kDrawIndexedPrimitive) {
+          const uint32_t idx_count =
+              scan.device_address
+                  ? scan.inline_draw.count
+                  : (scan.bytes.size() >= sizeof(DrawIndexedPrimitiveCommand)
+                         ? [data = scan.bytes.data()] {
+                             DrawIndexedPrimitiveCommand d{};
+                             std::memcpy(&d, data, offsetof(DrawIndexedPrimitiveCommand, draw_id));
+                             return d.index_count;
+                           }()
+                         : 0u);
+          if (idx_count < 300) ++small_shadow;
         }
       } else if (range == performance::GpuRange::kWaterReflections) {
         ++water;
@@ -33339,26 +33992,28 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       if (texture->packed_depth_source)
         texture_input_frames_[texture->packed_depth_source->generation] = submitted_frame;
     };
-    // Presentation is not recorded here: A11 needs the frontbuffer's other
-    // readers, and A3 checks the present source separately.
     if (lazy_resolves) {
       for (const NativeCommand& scan : current_frame_) {
-        for (const auto& texture : scan.textures) mark_input(texture);
+        for (uint32_t mask = scan.used_texture_mask; mask; mask &= mask - 1) {
+          const uint32_t stage = uint32_t(std::countr_zero(mask));
+          if (stage >= scan.textures.size()) break;
+          mark_input(scan.textures[stage]);
+        }
         mark_input(scan.postfx_half_scene);
         mark_input(scan.depth_handoff_source);
       }
     } else if (present_source && REXCVAR_GET(gta4_native_present_from_surface)) {
-      // A11 alone needs only whether anything reads the frontbuffer: compare
-      // resource pointers (one object per generation), no map writes.
       const NativeTextureResource* frontbuffer = present_source.get();
       bool read = false;
       if (pipelined_recording_ && frame_constant_bound_.valid && frame_constant_bound_.read_epoch &&
           REXCVAR_GET(gta4_native_assembled_frame_scans)) {
-        // A later frame's stamp only makes this conservative (an extra resolve).
         read = __atomic_load_n(&frontbuffer->assembly_read_epoch, __ATOMIC_RELAXED) >=
                frame_constant_bound_.read_epoch;
       } else for (const NativeCommand& scan : current_frame_) {
-        for (const auto& texture : scan.textures) {
+        for (uint32_t mask = scan.used_texture_mask; mask; mask &= mask - 1) {
+          const uint32_t stage = uint32_t(std::countr_zero(mask));
+          if (stage >= scan.textures.size()) break;
+          const auto& texture = scan.textures[stage];
           read |= texture && (texture.get() == frontbuffer ||
                               texture->packed_depth_source.get() == frontbuffer);
         }
@@ -33376,9 +34031,6 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
   }
   present_surface_override_ = nullptr;
   if (deferred_frontbuffer_resolve_) {
-    // A11 skipped the previous frame's frontbuffer resolve. Record it now,
-    // before this frame touches the surface, unless this frame resolves the
-    // frontbuffer again itself.
     const uint64_t generation = deferred_frontbuffer_resolve_->resolve_destination->generation;
     bool resolved_again = false;
     for (const NativeCommand& scan : current_frame_) {
@@ -33391,18 +34043,21 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
   }
   size_t merged_up_until = 0;
   std::vector<const NativeCommand*> up_run;
-  // The recorder's time goes mostly to first touches of the ~3 KB commands
-  // and the state they point to (cache misses): fetch the fields recording
-  // reads a few commands ahead, and the state objects once their pointers are
-  // in cache.
-  // [ps5 port] On Game Thread Capture's Compare, off and on with the game's
-  // render thread's prefetching (rex::frame_stats::g_capture_prefetch).
   const bool prefetch_commands = REXCVAR_GET(gta4_native_recorder_prefetch)
-#if REX_PLATFORM_PS5
+#if REX_PLATFORM_PS5 || REX_PLATFORM_PS4
                                  && rex::frame_stats::g_capture_prefetch.load(std::memory_order_relaxed)
 #endif
       ;
   const bool verify_fixed_state = VerifyFixedStateSnapshots();
+  const bool legacy_ps9_bypass = REXCVAR_GET(gta4_native_light_ps9_stencil_bypass);
+  const std::string_view ps9_stencil_probe = REXCVAR_GET(gta4_native_light_ps9_stencil_probe);
+  const bool any_ps9_probe = legacy_ps9_bypass || (ps9_stencil_probe != "original");
+  const std::string_view stencil_face_probe = REXCVAR_GET(gta4_native_light_stencil_face_probe);
+  const bool any_stencil_face_probe = (stencil_face_probe != "original");
+  const bool phone_trace_enabled = PhoneTraceConfig().enabled;
+  const bool phone_lineage_enabled = phone_trace_enabled && PhoneTraceConfig().lineage;
+  std::unique_ptr<NativeCommand> probe_scratch_command;
+  const bool use_compact_stream = (current_frame_compact_.size() == current_frame_.size());
   const auto prefetch_command = [](const NativeCommand& ahead) {
     __builtin_prefetch(&ahead.type);
     __builtin_prefetch(&ahead.bytes);
@@ -33414,20 +34069,13 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
     __builtin_prefetch(&ahead.fixed_function_state);
     __builtin_prefetch(reinterpret_cast<const uint8_t*>(&ahead.fixed_function_state) + 64);
     __builtin_prefetch(&ahead.vertex_buffers);
-    // [ps5 port] The shared-constant key reads the sampler indices and the
-    // used stages' fetch words (LOD bias).
     __builtin_prefetch(&ahead.sampler_descriptor_indices);
     __builtin_prefetch(&ahead.texture_fetches);
     __builtin_prefetch(reinterpret_cast<const uint8_t*>(&ahead.texture_fetches) + 64);
-    // [ps5 port] Also read for every draw: the index buffer and signatures line
-    // (prefetch_state reads it two ahead), the fixed state's later lines.
     __builtin_prefetch(&ahead.index_buffer);
     __builtin_prefetch(&ahead.fixed_function_state.stencil_enable);
     __builtin_prefetch(&ahead.fixed_function_state.color_write_mask);
   };
-  // [ps5 port] Recording an indexed draw reads its index buffer's and first
-  // vertex streams' resources (flags, payloads, host index copy, persistent
-  // memo: their first four lines), then the persistent entry the memo names.
   const auto is_draw_command = [](const NativeCommand& ahead) {
     return ahead.type == CommandType::kDrawIndexedPrimitive ||
            ahead.type == CommandType::kDrawPrimitive;
@@ -33437,11 +34085,6 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
     const auto* bytes = reinterpret_cast<const uint8_t*>(resource);
     for (size_t line = 0; line < 4; ++line) __builtin_prefetch(bytes + line * 64);
   };
-  // [ps5 port] The pipeline and shader state objects are a few hundred bytes
-  // (render targets, vertex streams, shader pointers, the pipeline memo, the
-  // constant versions): fetch all of each, once per distinct object (runs of
-  // draws share them). The first line alone left the shader pointers the
-  // next step reads, and the memo, to miss.
   const void* prefetched_pipeline_state = nullptr;
   const void* prefetched_shader_state = nullptr;
   const auto prefetch_object = [](const void* object, size_t size) {
@@ -33464,15 +34107,12 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       prefetch_buffer_resource(ahead.vertex_buffers[1].get());
     }
   };
-  // [ps5 port] One level further, a command later: what the state objects
-  // point to (the shaders, and the constant versions binding reads first).
   const auto prefetch_pointees = [&](const NativeCommand& ahead) {
     if (const auto* state = ahead.pipeline_state.get()) {
       if (state->vertex_shader_resource) __builtin_prefetch(state->vertex_shader_resource);
       if (state->pixel_shader_resource) __builtin_prefetch(state->pixel_shader_resource);
     }
     if (const auto* state = ahead.shader_state.get()) {
-      // [ps5 port] Both lines: binding reads byte_size and materialized.
       for (const ConstantStateVersion* constants :
            {state->vertex_constants.get(), state->pixel_constants.get()}) {
         if (!constants) continue;
@@ -33495,6 +34135,16 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
   const uint32_t ps4_ramp_n = ps4_frame_ring::frame_ramp_n.load(std::memory_order_relaxed);
   const uint32_t ps4_ramp_allowed =
       ps4_ramp_n == UINT32_MAX ? UINT32_MAX : (ps4_ramp_n == 0 ? 0 : ps4_ramp_n - 1);
+  const bool ps4_render_limits_enabled = REXCVAR_GET(ps4_render_limits);
+  const uint32_t ps4_max_draws = REXCVAR_GET(ps4_render_max_draws);
+  const uint32_t ps4_skip_phases = REXCVAR_GET(ps4_render_skip_phases);
+  ps4_frame_ring::recording_commands.clear();
+  if (ps4_frame_ring::recording_commands.capacity() < current_frame_.size()) {
+    ps4_frame_ring::recording_commands.reserve(
+        std::max<size_t>(2048, current_frame_.size()));
+  }
+  ps4_frame_ring::recording_has_3d_draw = false;
+  ps4_frame_ring::recording_populated = true;
 #endif
   for (size_t command_index = 0; command_index < current_frame_.size(); ++command_index) {
     PS4_RSPLIT(kLoop);
@@ -33504,39 +34154,53 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       if (command_index + 2 < current_frame_.size()) prefetch_state(current_frame_[command_index + 2]);
       if (command_index + 1 < current_frame_.size()) prefetch_pointees(current_frame_[command_index + 1]);
     }
+    const CompactFrameCommand* compact_cmd =
+        use_compact_stream ? &current_frame_compact_[command_index] : nullptr;
+#if REX_PLATFORM_PS4
+    {
+      const NativeCommand& ring_cmd = current_frame_[command_index];
+      ps4_frame_ring::recording_has_3d_draw |=
+          ring_cmd.type == CommandType::kDrawIndexedPrimitive;
+      ps4_frame_ring::recording_commands.push_back(
+          {uint32_t(ring_cmd.type), uint32_t(ring_cmd.render_phase), ring_cmd.used_texture_mask,
+           ring_cmd.failed_texture_mask, ring_cmd.realized_image_mask,
+           ring_cmd.pipeline_memo_signature, ring_cmd.texture_inputs_signature});
+    }
+#endif
     if (command_index < merged_up_until) {
       continue;  // Recorded as part of the previous DrawPrimitiveUp batch.
     }
+    const CommandType cmd_type =
+        compact_cmd ? compact_cmd->type : current_frame_[command_index].type;
     const NativeCommand& queued_command = current_frame_[command_index];
 #if REX_PLATFORM_PS4
-    if (REXCVAR_GET(ps4_render_limits) &&
-        queued_command.type != CommandType::kClear &&
-        queued_command.type != CommandType::kResolve &&
-        queued_command.type != CommandType::kDrawPrimitiveUp) {
+    if (ps4_render_limits_enabled &&
+        cmd_type != CommandType::kClear &&
+        cmd_type != CommandType::kResolve &&
+        cmd_type != CommandType::kDrawPrimitiveUp) {
       gpu_flight::Record("native.ps4-limited-command-skipped",
                          NativeVulkanHandleIdentity(command_buffer),
                          submission_tracker_->GetCurrentSubmission(), submitted_frame,
-                         command_index, uint32_t(queued_command.type), 1);
+                         command_index, uint32_t(cmd_type), 1);
       continue;
     }
-    if (queued_command.type == CommandType::kDrawPrimitive ||
-        queued_command.type == CommandType::kDrawIndexedPrimitive ||
-        queued_command.type == CommandType::kDrawPrimitiveUp ||
-        queued_command.type == CommandType::kClear ||
-        queued_command.type == CommandType::kResolve ||
-        queued_command.type == CommandType::kDepthSurfaceHandoff) {
+    if (cmd_type == CommandType::kDrawPrimitive ||
+        cmd_type == CommandType::kDrawIndexedPrimitive ||
+        cmd_type == CommandType::kDrawPrimitiveUp ||
+        cmd_type == CommandType::kClear ||
+        cmd_type == CommandType::kResolve ||
+        cmd_type == CommandType::kDepthSurfaceHandoff) {
       if (ps4_ramp_allowed != UINT32_MAX && ps4_ramp_gpu_commands >= ps4_ramp_allowed) {
         continue;
       }
       ++ps4_ramp_gpu_commands;
     }
-    if (queued_command.type == CommandType::kDrawPrimitive ||
-        queued_command.type == CommandType::kDrawIndexedPrimitive ||
-        queued_command.type == CommandType::kDrawPrimitiveUp) {
+    if (cmd_type == CommandType::kDrawPrimitive ||
+        cmd_type == CommandType::kDrawIndexedPrimitive ||
+        cmd_type == CommandType::kDrawPrimitiveUp) {
       const uint32_t phase_bit = 1u << (uint32_t(queued_command.render_phase) & 31u);
-      const uint32_t max_draws = REXCVAR_GET(ps4_render_max_draws);
-      if ((REXCVAR_GET(ps4_render_skip_phases) & phase_bit) ||
-          (max_draws && ps4_bisect_draws >= max_draws)) {
+      if ((ps4_skip_phases & phase_bit) ||
+          (ps4_max_draws && ps4_bisect_draws >= ps4_max_draws)) {
         continue;
       }
       ++ps4_bisect_draws;
@@ -33544,45 +34208,46 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
 #endif
     // Optional small-draw culling in the water reflection and shadow passes.
     if ((water_reflection_min_indices || shadow_min_indices) &&
-        queued_command.type == CommandType::kDrawIndexedPrimitive &&
-        queued_command.bytes.size() >= sizeof(DrawIndexedPrimitiveCommand)) {
-      DrawIndexedPrimitiveCommand draw{};
-      std::memcpy(&draw, queued_command.bytes.data(), sizeof(draw));
-      if (draw.index_count < std::max(water_reflection_min_indices, shadow_min_indices)) {
+        cmd_type == CommandType::kDrawIndexedPrimitive) {
+      const uint32_t culled_index_count =
+          compact_cmd ? compact_cmd->count
+                      : (queued_command.device_address
+                             ? queued_command.inline_draw.count
+                             : (queued_command.bytes.size() >= sizeof(DrawIndexedPrimitiveCommand)
+                                    ? [&]() {
+                                        DrawIndexedPrimitiveCommand d{};
+                                        std::memcpy(&d, queued_command.bytes.data(),
+                                                    offsetof(DrawIndexedPrimitiveCommand, draw_id));
+                                        return d.index_count;
+                                      }()
+                                    : UINT32_MAX));
+      if (culled_index_count < std::max(water_reflection_min_indices, shadow_min_indices)) {
         const performance::GpuRange range = performance_range_for_command(queued_command);
         if (range == performance::GpuRange::kWaterReflections && !skip_water_reflection &&
-            draw.index_count < water_reflection_min_indices) {
+            culled_index_count < water_reflection_min_indices) {
           g_water_reflection_draws_culled.fetch_add(1, std::memory_order_relaxed);
           continue;
         }
-        // (The pass tag reaches the renderer only with the profiler on; the
-        // shadow map's target identifies the pass otherwise.)
         if ((range == performance::GpuRange::kRetailWarpShadow || shadow_map_draw(queued_command)) &&
-            draw.index_count < shadow_min_indices) {
+            culled_index_count < shadow_min_indices) {
           g_shadow_draws_culled.fetch_add(1, std::memory_order_relaxed);
           continue;
         }
       }
     }
 #if REX_PLATFORM_PS4
-    // PS4 has no GPU pass markers in play, so the shadow pass is never tagged
-    // kRetailWarpShadow below: its clears and draws are known by their target
-    // (shadow_map_draw), its resolves by their source, the surface those used.
-    // On a rest frame (gta4_native_shadow_interval) all three are dropped, so
-    // the shadow texture keeps the last update; the hooks already dropped the
-    // draws before hand-off.
     {
       static uint32_t ps4_shadow_surface = 0;  // (the recorder's own)
       const bool shadow_target =
-          (queued_command.type == CommandType::kClear ||
-           queued_command.type == CommandType::kDrawPrimitive ||
-           queued_command.type == CommandType::kDrawPrimitiveUp ||
-           queued_command.type == CommandType::kDrawIndexedPrimitive) &&
+          (cmd_type == CommandType::kClear ||
+           cmd_type == CommandType::kDrawPrimitive ||
+           cmd_type == CommandType::kDrawPrimitiveUp ||
+           cmd_type == CommandType::kDrawIndexedPrimitive) &&
           shadow_map_draw(queued_command);
       if (shadow_target) ps4_shadow_surface = queued_command.snapshot_depth_stencil.handle;
       if (skip_shadows) {
         if (shadow_target) continue;
-        if (queued_command.type == CommandType::kResolve && ps4_shadow_surface &&
+        if (cmd_type == CommandType::kResolve && ps4_shadow_surface &&
             queued_command.bytes.size() >= sizeof(ResolveCommand)) {
           ResolveCommand resolve;
           std::memcpy(&resolve, queued_command.bytes.data(), sizeof(resolve));
@@ -33591,14 +34256,11 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       }
     }
 #endif
-    // Draws, clears and resolves of the water reflection capture: the reflection
-    // texture keeps the previous capture on skipped frames.
     if ((skip_water_reflection || skip_environment_reflection || skip_shadows) &&
-        (queued_command.type == CommandType::kDrawPrimitive ||
-         queued_command.type == CommandType::kDrawPrimitiveUp ||
-         queued_command.type == CommandType::kDrawIndexedPrimitive ||
-         queued_command.type == CommandType::kClear || queued_command.type == CommandType::kResolve)) {
-      // One classification serves both checks.
+        (cmd_type == CommandType::kDrawPrimitive ||
+         cmd_type == CommandType::kDrawPrimitiveUp ||
+         cmd_type == CommandType::kDrawIndexedPrimitive ||
+         cmd_type == CommandType::kClear || cmd_type == CommandType::kResolve)) {
       const performance::GpuRange range = performance_range_for_command(queued_command);
       if ((skip_water_reflection && range == performance::GpuRange::kWaterReflections) ||
           (skip_environment_reflection && range == performance::GpuRange::kEnvironmentReflections) ||
@@ -33607,9 +34269,9 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       }
     }
     if ((water_reflection_off || environment_reflection_off || shadows_off) &&
-        (queued_command.type == CommandType::kDrawPrimitive ||
-         queued_command.type == CommandType::kDrawPrimitiveUp ||
-         queued_command.type == CommandType::kDrawIndexedPrimitive)) {
+        (cmd_type == CommandType::kDrawPrimitive ||
+         cmd_type == CommandType::kDrawPrimitiveUp ||
+         cmd_type == CommandType::kDrawIndexedPrimitive)) {
       const performance::GpuRange range = performance_range_for_command(queued_command);
       if ((water_reflection_off && range == performance::GpuRange::kWaterReflections) ||
           (environment_reflection_off && range == performance::GpuRange::kEnvironmentReflections) ||
@@ -33618,7 +34280,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
         continue;
       }
     }
-    if (lazy_resolves && queued_command.type == CommandType::kResolve &&
+    if (lazy_resolves && cmd_type == CommandType::kResolve &&
         queued_command.resolve_destination && queued_command.resolve_swap == UINT32_MAX) {
       const uint64_t generation = queued_command.resolve_destination->generation;
       const auto input = texture_input_frames_.find(generation);
@@ -33628,7 +34290,6 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       if (!recently_used) {
         ResolveCommand resolve;
         std::memcpy(&resolve, queued_command.bytes.data(), sizeof(resolve));
-        // Resolves that also clear the source change it for later draws.
         bool pinned = (resolve.flags & 0x300u) != 0 || !resolve.destination_texture;
         if (!pinned) {
           std::lock_guard lock(cpu_read_textures_mutex_);
@@ -33647,11 +34308,14 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
               profile_state && profile_state->pixel_shader_resource ? profile_state->pixel_shader_resource->hash : 0};
     });
     const profile::CpuScope detail_command_scope(profile::CpuOp::kRecordCommand);
-    if ((queued_command.trace_flags & NativeCommand::kTracePhone) || phone_frame_trace_)
+    const uint8_t cmd_trace_flags =
+        compact_cmd ? compact_cmd->trace_flags : queued_command.trace_flags;
+    if ((cmd_trace_flags & NativeCommand::kTracePhone) || phone_frame_trace_)
       phone_frame_trace_ = queued_command.phone_trace;
     phone_record_event_ = phone_frame_trace_ ? phone_frame_trace_->event : 0;
-    phone_lineage_draw_active_ = PhoneTraceConfig().lineage && phone_probe_commands.contains(command_index);
-    if (queued_command.type == CommandType::kReleaseResource) {
+    phone_lineage_draw_active_ =
+        phone_lineage_enabled && phone_probe_commands.contains(command_index);
+    if (cmd_type == CommandType::kReleaseResource) {
       if (rendering) {
         end_rendering(__LINE__);
         rendering = false;
@@ -33661,161 +34325,170 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       QueueSurfaceImageRelease(release.resource);
       continue;
     }
-    if ((queued_command.type == CommandType::kDrawPrimitive ||
-         queued_command.type == CommandType::kDrawPrimitiveUp ||
-         queued_command.type == CommandType::kDrawIndexedPrimitive ||
-         queued_command.type == CommandType::kClear) &&
+    if ((cmd_type == CommandType::kDrawPrimitive ||
+         cmd_type == CommandType::kDrawPrimitiveUp ||
+         cmd_type == CommandType::kDrawIndexedPrimitive ||
+         cmd_type == CommandType::kClear) &&
         verify_fixed_state &&
         queued_command.recorded_fixed_function_state_hash !=
             HashFixedFunctionState(queued_command.fixed_function_state)) {
       REXLOG_ERROR(
           "gta4-native-light-state: point=fixed-state-snapshot-mismatch frame={} cmd={} "
           "type={} context={:08X} captured={:016X} finalized={:016X} execution={:016X}",
-          submitted_frame, command_index, CommandTypeName(queued_command.type),
+          submitted_frame, command_index, CommandTypeName(cmd_type),
           queued_command.light_trace_id, queued_command.captured_fixed_function_state_hash,
           queued_command.recorded_fixed_function_state_hash,
           HashFixedFunctionState(queued_command.fixed_function_state));
       return false;
     }
-    std::optional<NativeCommand> light_stencil_bypass_command;
-    std::optional<NativeCommand> light_stencil_face_probe_command;
     const NativeCommand* command_pointer = &queued_command;
-    constexpr uint64_t kDeferredLightingPs9Hash = 0x23C88DA6F953E36Bull;
-    constexpr uint32_t kFillerVolumePointTechnique = 11;
-    const std::string& ps9_stencil_probe = REXCVAR_GET(gta4_native_light_ps9_stencil_probe);
-    const bool ps9_accumulation_draw =
-        queued_command.light_trace_technique == kFillerVolumePointTechnique &&
-        queued_command.light_trace_mode == 0 && queued_command.pipeline_state &&
-        queued_command.pipeline_state->vertex_shader_resource &&
-        queued_command.pipeline_state->pixel_shader_resource &&
-        queued_command.pipeline_state->pixel_shader_resource->hash == kDeferredLightingPs9Hash;
-    uint64_t ps9_probe_instance = 0;
-    if (ps9_accumulation_draw && queued_command.shader_state &&
-        queued_command.shader_state->vertex_constants) {
-      const std::shared_ptr<const std::vector<uint8_t>> vertex_constants =
-          profile::CpuCall(profile::CpuOp::kConstantMaterialize, [&] { return AuthoritativeConstantState::Materialize(queued_command.shader_state->vertex_constants); });
-      const std::optional<uint32_t> constant_base = DeferredLocalLightConstantBase(
-          queued_command.pipeline_state->vertex_shader_resource->filename);
-      if (vertex_constants && constant_base) {
-        ps9_probe_instance = StableDeferredLocalLightInstanceId(*vertex_constants, *constant_base);
+    if (any_ps9_probe) {
+      constexpr uint64_t kDeferredLightingPs9Hash = 0x23C88DA6F953E36Bull;
+      constexpr uint32_t kFillerVolumePointTechnique = 11;
+      const bool ps9_accumulation_draw =
+          queued_command.light_trace_technique == kFillerVolumePointTechnique &&
+          queued_command.light_trace_mode == 0 && queued_command.pipeline_state &&
+          queued_command.pipeline_state->vertex_shader_resource &&
+          queued_command.pipeline_state->pixel_shader_resource &&
+          queued_command.pipeline_state->pixel_shader_resource->hash == kDeferredLightingPs9Hash;
+      uint64_t ps9_probe_instance = 0;
+      if (ps9_accumulation_draw && queued_command.shader_state &&
+          queued_command.shader_state->vertex_constants) {
+        const std::shared_ptr<const std::vector<uint8_t>> vertex_constants =
+            profile::CpuCall(profile::CpuOp::kConstantMaterialize, [&] {
+              return AuthoritativeConstantState::Materialize(
+                  queued_command.shader_state->vertex_constants);
+            });
+        const std::optional<uint32_t> constant_base = DeferredLocalLightConstantBase(
+            queued_command.pipeline_state->vertex_shader_resource->filename);
+        if (vertex_constants && constant_base) {
+          ps9_probe_instance =
+              StableDeferredLocalLightInstanceId(*vertex_constants, *constant_base);
+        }
       }
-    }
-    const bool legacy_ps9_bypass = REXCVAR_GET(gta4_native_light_ps9_stencil_bypass);
-    const bool targeted_ps9_probe =
-        ps9_probe_instance == kApartmentBulbX890Instance && ps9_stencil_probe != "original";
-    if (ps9_accumulation_draw && (legacy_ps9_bypass || targeted_ps9_probe)) {
-      light_stencil_bypass_command.emplace(queued_command);
-      NativeFixedFunctionState& fixed = light_stencil_bypass_command->fixed_function_state;
-      if (legacy_ps9_bypass || ps9_stencil_probe == "always") {
-        fixed.stencil_enable = 0;
-      } else if (ps9_stencil_probe == "equal-baseline") {
-        fixed.stencil_enable = 1;
-        fixed.two_sided_stencil = 0;
-        fixed.stencil_function = 2;
-        fixed.stencil_reference = 0xFF;
-        fixed.stencil_mask = 0xFF;
-      }
-      command_pointer = &*light_stencil_bypass_command;
+      const bool targeted_ps9_probe =
+          ps9_probe_instance == kApartmentBulbX890Instance && ps9_stencil_probe != "original";
+      if (ps9_accumulation_draw && (legacy_ps9_bypass || targeted_ps9_probe)) {
+        if (!probe_scratch_command) probe_scratch_command = std::make_unique<NativeCommand>();
+        *probe_scratch_command = queued_command;
+        NativeFixedFunctionState& fixed = probe_scratch_command->fixed_function_state;
+        if (legacy_ps9_bypass || ps9_stencil_probe == "always") {
+          fixed.stencil_enable = 0;
+        } else if (ps9_stencil_probe == "equal-baseline") {
+          fixed.stencil_enable = 1;
+          fixed.two_sided_stencil = 0;
+          fixed.stencil_function = 2;
+          fixed.stencil_reference = 0xFF;
+          fixed.stencil_mask = 0xFF;
+        }
+        command_pointer = probe_scratch_command.get();
 
-      static std::atomic<uint64_t> probe_count{0};
-      const uint64_t probe = probe_count.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (probe <= 32 || !(probe % 4096)) {
-        REXLOG_INFO(
-            "gta4-native-light-stencil: ps9-probe={} frame={} cmd={} context={:08X} "
-            "instance={:016X} probe={} technique={} mode={} ps={:016X} probe-mode={} "
-            "stencil={} function={} reference={:02X}",
-            probe, submitted_frame, command_index, queued_command.light_trace_id,
-            ps9_probe_instance, ArtificialLightProbeName(ps9_probe_instance),
-            queued_command.light_trace_technique, queued_command.light_trace_mode,
-            kDeferredLightingPs9Hash, legacy_ps9_bypass ? "legacy-bypass" : ps9_stencil_probe,
-            fixed.stencil_enable, fixed.stencil_function, fixed.stencil_reference);
-      }
-    }
-
-    const std::string& stencil_face_probe = REXCVAR_GET(gta4_native_light_stencil_face_probe);
-    constexpr uint64_t kDeferredLightingVs1Hash = 0xA97B1F043F720396ull;
-    uint64_t stencil_face_probe_instance = 0;
-    if (stencil_face_probe != "original" && queued_command.pipeline_state &&
-        queued_command.pipeline_state->vertex_shader_resource &&
-        queued_command.pipeline_state->vertex_shader_resource->hash == kDeferredLightingVs1Hash &&
-        !queued_command.pipeline_state->pixel_shader_resource && queued_command.shader_state &&
-        queued_command.shader_state->vertex_constants) {
-      const std::shared_ptr<const std::vector<uint8_t>> vertex_constants =
-          profile::CpuCall(profile::CpuOp::kConstantMaterialize, [&] { return AuthoritativeConstantState::Materialize(queued_command.shader_state->vertex_constants); });
-      constexpr size_t kPositionOffset = size_t(209) * 16;
-      if (vertex_constants && vertex_constants->size() >= kPositionOffset + 12) {
-        const uint32_t position_x = LoadGuestWord(*vertex_constants, kPositionOffset + 0);
-        const uint32_t position_y = LoadGuestWord(*vertex_constants, kPositionOffset + 4);
-        const uint32_t position_z = LoadGuestWord(*vertex_constants, kPositionOffset + 8);
-        if (position_y == 0xC3F92482u && position_z == 0x41A8A5E7u &&
-            (position_x == uint32_t(kApartmentBulbX892Instance) ||
-             position_x == uint32_t(kApartmentBulbX890Instance))) {
-          stencil_face_probe_instance = position_x;
+        static std::atomic<uint64_t> probe_count{0};
+        const uint64_t probe = probe_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (probe <= 32 || !(probe % 4096)) {
+          REXLOG_INFO(
+              "gta4-native-light-stencil: ps9-probe={} frame={} cmd={} context={:08X} "
+              "instance={:016X} probe={} technique={} mode={} ps={:016X} probe-mode={} "
+              "stencil={} function={} reference={:02X}",
+              probe, submitted_frame, command_index, queued_command.light_trace_id,
+              ps9_probe_instance, ArtificialLightProbeName(ps9_probe_instance),
+              queued_command.light_trace_technique, queued_command.light_trace_mode,
+              kDeferredLightingPs9Hash, legacy_ps9_bypass ? "legacy-bypass" : ps9_stencil_probe,
+              fixed.stencil_enable, fixed.stencil_function, fixed.stencil_reference);
         }
       }
     }
-    if (stencil_face_probe_instance) {
-      light_stencil_face_probe_command.emplace(queued_command);
-      NativeFixedFunctionState& fixed = light_stencil_face_probe_command->fixed_function_state;
-      const uint32_t original_front_depth_fail = fixed.stencil_depth_fail;
-      const uint32_t original_back_depth_fail = fixed.ccw_stencil_depth_fail;
-      if (stencil_face_probe == "front-only") {
-        fixed.ccw_stencil_depth_fail = 0;
-      } else if (stencil_face_probe == "back-only") {
-        fixed.stencil_depth_fail = 0;
-      } else if (stencil_face_probe == "front-never") {
-        fixed.depth_function = 0;
-        fixed.ccw_stencil_depth_fail = 0;
-      } else if (stencil_face_probe == "back-never") {
-        fixed.depth_function = 0;
-        fixed.stencil_depth_fail = 0;
-      } else if (stencil_face_probe == "both-never") {
-        fixed.depth_function = 0;
-      } else if (stencil_face_probe == "swapped") {
-        std::swap(fixed.stencil_depth_fail, fixed.ccw_stencil_depth_fail);
-      } else if (stencil_face_probe == "cw-front") {
-        // Preserve no-cull rasterization, but reverse which winding receives
-        // the Vulkan front and back stencil states.
-        fixed.cull_mode = 4;
-      } else if (stencil_face_probe == "zpass-front") {
-        fixed.stencil_depth_fail = 0;
-        fixed.stencil_pass = original_front_depth_fail;
-        fixed.ccw_stencil_depth_fail = 0;
-        fixed.ccw_stencil_pass = 0;
-      } else if (stencil_face_probe == "zpass-back") {
-        fixed.stencil_depth_fail = 0;
-        fixed.stencil_pass = 0;
-        fixed.ccw_stencil_depth_fail = 0;
-        fixed.ccw_stencil_pass = original_back_depth_fail;
-      } else if (stencil_face_probe == "zpass-both") {
-        fixed.stencil_depth_fail = 0;
-        fixed.stencil_pass = original_front_depth_fail;
-        fixed.ccw_stencil_depth_fail = 0;
-        fixed.ccw_stencil_pass = original_back_depth_fail;
-      } else if (stencil_face_probe == "x890-zpass-back" &&
-                 stencil_face_probe_instance == kApartmentBulbX890Instance) {
-        fixed.stencil_depth_fail = 0;
-        fixed.stencil_pass = 0;
-        fixed.ccw_stencil_depth_fail = 0;
-        fixed.ccw_stencil_pass = original_back_depth_fail;
-      } else if (stencil_face_probe == "lequal-front") {
-        fixed.depth_function = 3;
-        fixed.ccw_stencil_depth_fail = 0;
-      } else if (stencil_face_probe == "lequal-back") {
-        fixed.depth_function = 3;
-        fixed.stencil_depth_fail = 0;
-      } else if (stencil_face_probe == "lequal-both") {
-        fixed.depth_function = 3;
+
+    if (any_stencil_face_probe) {
+      constexpr uint64_t kDeferredLightingVs1Hash = 0xA97B1F043F720396ull;
+      uint64_t stencil_face_probe_instance = 0;
+      if (queued_command.pipeline_state &&
+          queued_command.pipeline_state->vertex_shader_resource &&
+          queued_command.pipeline_state->vertex_shader_resource->hash == kDeferredLightingVs1Hash &&
+          !queued_command.pipeline_state->pixel_shader_resource && queued_command.shader_state &&
+          queued_command.shader_state->vertex_constants) {
+        const std::shared_ptr<const std::vector<uint8_t>> vertex_constants =
+            profile::CpuCall(profile::CpuOp::kConstantMaterialize, [&] {
+              return AuthoritativeConstantState::Materialize(
+                  queued_command.shader_state->vertex_constants);
+            });
+        constexpr size_t kPositionOffset = size_t(209) * 16;
+        if (vertex_constants && vertex_constants->size() >= kPositionOffset + 12) {
+          const uint32_t position_x = LoadGuestWord(*vertex_constants, kPositionOffset + 0);
+          const uint32_t position_y = LoadGuestWord(*vertex_constants, kPositionOffset + 4);
+          const uint32_t position_z = LoadGuestWord(*vertex_constants, kPositionOffset + 8);
+          if (position_y == 0xC3F92482u && position_z == 0x41A8A5E7u &&
+              (position_x == uint32_t(kApartmentBulbX892Instance) ||
+               position_x == uint32_t(kApartmentBulbX890Instance))) {
+            stencil_face_probe_instance = position_x;
+          }
+        }
       }
-      command_pointer = &*light_stencil_face_probe_command;
-      REXLOG_INFO(
-          "gta4-native-light-stencil: point=face-probe-command frame={} cmd={} bulb={} "
-          "instance={:08X} mode={} depth-func={} cull={} "
-          "front=zfail:{}:pass:{} back=zfail:{}:pass:{}",
-          submitted_frame, command_index, ArtificialLightProbeName(stencil_face_probe_instance),
-          uint32_t(stencil_face_probe_instance), stencil_face_probe, fixed.depth_function,
-          fixed.cull_mode, fixed.stencil_depth_fail, fixed.stencil_pass,
-          fixed.ccw_stencil_depth_fail, fixed.ccw_stencil_pass);
+      if (stencil_face_probe_instance) {
+        if (!probe_scratch_command) {
+          probe_scratch_command = std::make_unique<NativeCommand>(*command_pointer);
+        } else if (command_pointer != probe_scratch_command.get()) {
+          *probe_scratch_command = *command_pointer;
+        }
+        NativeFixedFunctionState& fixed = probe_scratch_command->fixed_function_state;
+        const uint32_t original_front_depth_fail = fixed.stencil_depth_fail;
+        const uint32_t original_back_depth_fail = fixed.ccw_stencil_depth_fail;
+        if (stencil_face_probe == "front-only") {
+          fixed.ccw_stencil_depth_fail = 0;
+        } else if (stencil_face_probe == "back-only") {
+          fixed.stencil_depth_fail = 0;
+        } else if (stencil_face_probe == "front-never") {
+          fixed.depth_function = 0;
+          fixed.ccw_stencil_depth_fail = 0;
+        } else if (stencil_face_probe == "back-never") {
+          fixed.depth_function = 0;
+          fixed.stencil_depth_fail = 0;
+        } else if (stencil_face_probe == "both-never") {
+          fixed.depth_function = 0;
+        } else if (stencil_face_probe == "swapped") {
+          std::swap(fixed.stencil_depth_fail, fixed.ccw_stencil_depth_fail);
+        } else if (stencil_face_probe == "cw-front") {
+          fixed.cull_mode = 4;
+        } else if (stencil_face_probe == "zpass-front") {
+          fixed.stencil_depth_fail = 0;
+          fixed.stencil_pass = original_front_depth_fail;
+          fixed.ccw_stencil_depth_fail = 0;
+          fixed.ccw_stencil_pass = 0;
+        } else if (stencil_face_probe == "zpass-back") {
+          fixed.stencil_depth_fail = 0;
+          fixed.stencil_pass = 0;
+          fixed.ccw_stencil_depth_fail = 0;
+          fixed.ccw_stencil_pass = original_back_depth_fail;
+        } else if (stencil_face_probe == "zpass-both") {
+          fixed.stencil_depth_fail = 0;
+          fixed.stencil_pass = original_front_depth_fail;
+          fixed.ccw_stencil_depth_fail = 0;
+          fixed.ccw_stencil_pass = original_back_depth_fail;
+        } else if (stencil_face_probe == "x890-zpass-back" &&
+                   stencil_face_probe_instance == kApartmentBulbX890Instance) {
+          fixed.stencil_depth_fail = 0;
+          fixed.stencil_pass = 0;
+          fixed.ccw_stencil_depth_fail = 0;
+          fixed.ccw_stencil_pass = original_back_depth_fail;
+        } else if (stencil_face_probe == "lequal-front") {
+          fixed.depth_function = 3;
+          fixed.ccw_stencil_depth_fail = 0;
+        } else if (stencil_face_probe == "lequal-back") {
+          fixed.depth_function = 3;
+          fixed.stencil_depth_fail = 0;
+        } else if (stencil_face_probe == "lequal-both") {
+          fixed.depth_function = 3;
+        }
+        command_pointer = probe_scratch_command.get();
+        REXLOG_INFO(
+            "gta4-native-light-stencil: point=face-probe-command frame={} cmd={} bulb={} "
+            "instance={:08X} mode={} depth-func={} cull={} "
+            "front=zfail:{}:pass:{} back=zfail:{}:pass:{}",
+            submitted_frame, command_index, ArtificialLightProbeName(stencil_face_probe_instance),
+            uint32_t(stencil_face_probe_instance), stencil_face_probe, fixed.depth_function,
+            fixed.cull_mode, fixed.stencil_depth_fail, fixed.stencil_pass,
+            fixed.ccw_stencil_depth_fail, fixed.ccw_stencil_pass);
+      }
     }
 
     const NativeCommand& command = *command_pointer;
@@ -39572,7 +40245,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
   static std::atomic<uint32_t> ps4_frame_summary_count{0};
   const uint32_t ps4_frame_summary_n =
       ps4_frame_summary_count.fetch_add(1, std::memory_order_relaxed) + 1;
-  if (ps4_frame_summary_n <= 8 || ps4_frame_summary_n % 120 == 0) {
+  if (ps4_frame_summary_n <= 8 || ps4_frame_summary_n % 900 == 0) {
     uint32_t ps4_type_draw = 0;
     uint32_t ps4_type_draw_up = 0;
     uint32_t ps4_type_draw_indexed = 0;
@@ -39580,8 +40253,8 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
     uint32_t ps4_type_resolve = 0;
     uint32_t ps4_type_present = 0;
     uint32_t ps4_type_other = 0;
-    for (const NativeCommand& frame_command : current_frame_) {
-      switch (frame_command.type) {
+    auto count_type = [&](CommandType t) {
+      switch (t) {
         case CommandType::kDrawPrimitive: ++ps4_type_draw; break;
         case CommandType::kDrawPrimitiveUp: ++ps4_type_draw_up; break;
         case CommandType::kDrawIndexedPrimitive: ++ps4_type_draw_indexed; break;
@@ -39590,6 +40263,11 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
         case CommandType::kPresent: ++ps4_type_present; break;
         default: ++ps4_type_other; break;
       }
+    };
+    if (current_frame_compact_.size() == current_frame_.size()) {
+      for (const CompactFrameCommand& fc : current_frame_compact_) count_type(fc.type);
+    } else {
+      for (const NativeCommand& fc : current_frame_) count_type(fc.type);
     }
     char ps4_frame_summary_line[512];
     const int ps4_frame_summary_length = std::snprintf(
@@ -40029,7 +40707,9 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
                     now - last_progress >= kStallDumpThresholdNs &&
                     !ps4_frame_stall_trace_dumped.exchange(true,
                                                             std::memory_order_relaxed)) {
-                  gpu_flight::Dump("ps4-native-frame-stall");
+                  if (gpu_flight::IsEnabled()) {
+                    gpu_flight::Dump("ps4-native-frame-stall");
+                  }
                   if (REXCVAR_GET(ps4_gpu_stall_exit_ms)) {
                     if (FILE* log =
                             std::fopen("/data/LibertyRecomp/logs/gta4-guest-trace.txt", "a")) {
@@ -40986,6 +41666,9 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
         // fence-validated 119-draw logo-transition shape so their bindings are
         // ready before BindCommonDrawState.
         constexpr size_t kPs4TextureCommandLimit = 6;
+#if !REX_PLATFORM_PS4
+        constexpr bool bounded_logo_transition_probe_allowed = false;
+#endif
         const bool ps4_skip_large_texture_batch = REX_PLATFORM_PS4 &&
             REXCVAR_GET(ps4_render_limits) && submitted_frame >= 3 &&
             current_frame_.size() > kPs4TextureCommandLimit &&
@@ -41414,33 +42097,44 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
         CommitNativeFlightSubmission(active_frame_slot_, submission, submitted_frame);
 #if REX_PLATFORM_PS4
         {
-          ps4_frame_ring::Frame snapshot;
-          snapshot.frame = submitted_frame;
-          snapshot.submission = submission;
-          snapshot.draw_cap = ps4_frame_ring::active_cap.exchange(UINT32_MAX, std::memory_order_relaxed);
-          snapshot.commands.reserve(current_frame_.size());
-          bool has_3d_draw = false;
-          for (const NativeCommand& c : current_frame_) {
-            has_3d_draw |= c.type == CommandType::kDrawIndexedPrimitive;
-            snapshot.commands.push_back({uint32_t(c.type), uint32_t(c.render_phase),
-                                         c.used_texture_mask, c.failed_texture_mask,
-                                         c.realized_image_mask, c.pipeline_memo_signature,
-                                         c.texture_inputs_signature});
+          if (!ps4_frame_ring::recording_populated ||
+              ps4_frame_ring::recording_commands.size() != current_frame_.size()) {
+            ps4_frame_ring::recording_commands.clear();
+            if (ps4_frame_ring::recording_commands.capacity() < current_frame_.size()) {
+              ps4_frame_ring::recording_commands.reserve(
+                  std::max<size_t>(2048, current_frame_.size()));
+            }
+            ps4_frame_ring::recording_has_3d_draw = false;
+            for (const NativeCommand& c : current_frame_) {
+              ps4_frame_ring::recording_has_3d_draw |=
+                  c.type == CommandType::kDrawIndexedPrimitive;
+              ps4_frame_ring::recording_commands.push_back(
+                  {uint32_t(c.type), uint32_t(c.render_phase), c.used_texture_mask,
+                   c.failed_texture_mask, c.realized_image_mask, c.pipeline_memo_signature,
+                   c.texture_inputs_signature});
+            }
           }
-          // The first frames with 3D draws are written up front, before the GPU runs them.
+          ps4_frame_ring::recording_populated = false;
+          const uint32_t draw_cap =
+              ps4_frame_ring::active_cap.exchange(UINT32_MAX, std::memory_order_relaxed);
+          const bool has_3d_draw = ps4_frame_ring::recording_has_3d_draw;
+          std::lock_guard<std::mutex> lock(ps4_frame_ring::mutex);
+          ps4_frame_ring::Frame& dst = ps4_frame_ring::frames[ps4_frame_ring::next & 1];
+          dst.frame = submitted_frame;
+          dst.submission = submission;
+          dst.draw_cap = draw_cap;
+          dst.commands.swap(ps4_frame_ring::recording_commands);
+          ++ps4_frame_ring::next;
           static std::atomic<uint32_t> ps4_3d_frame_dumps{0};
           if (has_3d_draw && submitted_frame >= 100 &&
               ps4_3d_frame_dumps.fetch_add(1, std::memory_order_relaxed) < 2) {
             if (FILE* log = std::fopen("/data/LibertyRecomp/logs/gta4-guest-trace.txt", "a")) {
-              ps4_frame_ring::Write(log, snapshot, "first-3d");
+              ps4_frame_ring::Write(log, dst, "first-3d");
               std::fclose(log);
             }
           }
-          std::lock_guard<std::mutex> lock(ps4_frame_ring::mutex);
-          ps4_frame_ring::frames[ps4_frame_ring::next & 1] = std::move(snapshot);
-          ++ps4_frame_ring::next;
         }
-        if (submitted_frame == 2380) {
+        if (submitted_frame == 2380 && gpu_flight::IsEnabled()) {
           gpu_flight::Dump("black-screen-frame-after-queue-submit");
         }
 #endif
@@ -41638,6 +42332,8 @@ void Gta4NativeGraphicsSystem::DestroyNativeRendererObjects() {
   native_samplers_.clear();
   native_format_properties_.clear();
   native_sampler_indices_.clear();
+  format_linear_filter_cache_.fill(0);
+  ++sampler_lookup_epoch_;
   if (native_pipeline_cache_) {
     profile::CpuCall(profile::CpuOp::kDriverDestruction, [&] { return dfn.vkDestroyPipelineCache(device, native_pipeline_cache_, nullptr); });
     native_pipeline_cache_ = VK_NULL_HANDLE;
@@ -41684,6 +42380,8 @@ void Gta4NativeGraphicsSystem::DestroyNativeRendererObjects() {
   }
   native_surface_images_.clear();
   surface_images_by_handle_.clear();
+  BumpSurfaceLookupEpoch();
+  resolve_rendering_target_memo_.valid = false;
   pending_surface_release_ids_.clear();
   native_placement_owners_.clear();
   ++placement_owners_erase_epoch_;

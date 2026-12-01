@@ -82,9 +82,16 @@ class NativeDescriptorWorkingSet {
       return std::nullopt;
     if (!active_pages_ && !StartPage())
       return std::nullopt;
+    auto fast_fits = [&](const Page& page) {
+      return page.image_lookup.size() <= image_capacity_ &&
+             image_capacity_ - page.image_lookup.size() >= Stages &&
+             page.sampler_lookup.size() <= sampler_capacity_ &&
+             sampler_capacity_ - page.sampler_lookup.size() >= Stages;
+    };
     auto fits = [&](const Page& page) {
-      return page.image_lookup.size() + Missing(page.image_lookup, images) <= image_capacity_ &&
-             page.sampler_lookup.size() + Missing(page.sampler_lookup, samplers) <= sampler_capacity_;
+      return fast_fits(page) ||
+             (page.image_lookup.size() + Missing(page.image_lookup, images) <= image_capacity_ &&
+              page.sampler_lookup.size() + Missing(page.sampler_lookup, samplers) <= sampler_capacity_);
     };
     if (!fits(pages_[active_pages_ - 1])) {
       if (!StartPage() || !fits(pages_[active_pages_ - 1]))
@@ -132,22 +139,29 @@ class NativeDescriptorWorkingSet {
                          const FrameGenerationMap<uint64_t, uint32_t>& previous,
                          std::vector<uint64_t>& values, uint64_t key,
                          uint32_t capacity, size_t& free_cursor) {
-    if (const auto* existing = lookup.Find(key)) return *existing;
-    uint32_t index = UINT32_MAX;
-    if (const auto* old = previous.Find(key); old && *old < values.size() && !values[*old]) {
-      index = *old;
-    } else if (values.size() < capacity) {
-      // Prefer fresh space to displacing an old binding used by a later draw.
-      index = uint32_t(values.size());
-      values.push_back(0);
-    } else {
-      while (free_cursor < values.size() && values[free_cursor]) ++free_cursor;
-      if (free_cursor == values.size()) return UINT32_MAX;
-      index = uint32_t(free_cursor++);
+    uint32_t reserved_index = UINT32_MAX;
+    const auto result = lookup.FindOrInsertWith(key, [&](uint32_t& out) {
+      uint32_t index = UINT32_MAX;
+      if (const auto* old = previous.Find(key); old && *old < values.size() && !values[*old]) {
+        index = *old;
+      } else if (values.size() < capacity) {
+        // Prefer fresh space to displacing an old binding used by a later draw.
+        index = uint32_t(values.size());
+        values.push_back(0);
+      } else {
+        while (free_cursor < values.size() && values[free_cursor]) ++free_cursor;
+        if (free_cursor == values.size()) return false;
+        index = uint32_t(free_cursor++);
+      }
+      reserved_index = index;
+      out = index;
+      return true;
+    });
+    if (!result) return UINT32_MAX;
+    if (result.inserted) {
+      values[reserved_index] = key;
     }
-    if (!lookup.Insert(key, index)) return UINT32_MAX;
-    values[index] = key;
-    return index;
+    return *result.value;
   }
   bool StartPage() {
     if (active_pages_ >= maximum_pages_)

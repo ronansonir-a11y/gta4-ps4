@@ -64,3 +64,14 @@ TEST_CASE("GTA IV anisotropic filtering preserves ineligible title samplers") {
 
 }  // namespace
 }  // namespace rex::graphics::gta4_native
+
+TEST_CASE("Parsed anisotropy policy matches string policy for all supported modes") {
+  using namespace rex::graphics::gta4_native;
+  const MaterialAnisotropicFilterState state{};
+  for (auto text : {"original", "1x", "2x", "4x", "8x", "16x", "invalid"}) {
+    for (bool eligible : {false, true}) {
+      CHECK(ApplyMaterialAnisotropicFiltering(state, text, eligible) ==
+            ApplyMaterialAnisotropicFiltering(state, ParseMaterialAnisotropicFilteringMode(text), eligible));
+    }
+  }
+}

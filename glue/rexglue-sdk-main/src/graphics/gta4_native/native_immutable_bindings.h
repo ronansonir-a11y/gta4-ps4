@@ -104,6 +104,9 @@ class NativeImmutableBindings {
   size_t retained_capacity_bytes() const {
     return owners_.capacity() * sizeof(owners_[0]);
   }
+  bool ReserveBuckets(size_t min_buckets) {
+    return versions_.ReserveBuckets(min_buckets) && contents_.ReserveBuckets(min_buckets);
+  }
  private:
   FrameGenerationMap<FrameConstantIdentity, Entry, FrameConstantIdentityHash> versions_;
   FrameGenerationMap<NativeConstantContentKey, Entry, NativeConstantContentHash> contents_;
@@ -139,5 +142,21 @@ constexpr auto NativeSharedKeyWords(const SharedConstantSemanticKey<Stages>& key
   append(key.descriptor_backend); append(key.environment_present);
   append(key.split_postfx_applied);
   return words;
+}
+
+template <size_t Stages>
+inline uint64_t HashNativeSharedKey(const SharedConstantSemanticKey<Stages>& key) noexcept {
+  if constexpr ((Stages & 1u) == 0) {
+    constexpr size_t kExpectedDenseBytes = Stages * 3 * sizeof(uint32_t) + 9 * sizeof(uint64_t) +
+                                           29 * sizeof(uint32_t) + 3 * sizeof(uint8_t);
+    static_assert(std::is_standard_layout_v<SharedConstantSemanticKey<Stages>>);
+    static_assert(offsetof(SharedConstantSemanticKey<Stages>, split_postfx_applied) +
+                      sizeof(key.split_postfx_applied) ==
+                  kExpectedDenseBytes);
+    return XXH3_64bits(&key, kExpectedDenseBytes);
+  } else {
+    const auto words = NativeSharedKeyWords(key);
+    return XXH3_64bits(words.data(), sizeof(words));
+  }
 }
 }  // namespace rex::graphics::gta4_native

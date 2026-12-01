@@ -206,3 +206,27 @@ TEST_CASE("Grouped constant comparison never skips initialization at a partial g
     }
   }
 }
+
+TEST_CASE("Frame generation map constructs only on insertion and survives growth", "[native-upload][map]") {
+  FrameGenerationMap<uint64_t, uint64_t> map;
+  REQUIRE(map.ReserveBuckets(4));
+  unsigned calls = 0;
+  auto make = [&](uint64_t& value) { ++calls; value = 123; return true; };
+  auto first = map.FindOrInsertWith(7, make);
+  REQUIRE(first);
+  CHECK(first.inserted);
+  CHECK(*first.value == 123);
+  auto hit = map.FindOrInsertWith(7, make);
+  REQUIRE(hit);
+  CHECK_FALSE(hit.inserted);
+  CHECK(calls == 1);
+  auto failed = map.FindOrInsertWith(8, [&](uint64_t&) { ++calls; return false; });
+  CHECK_FALSE(failed);
+  CHECK(map.Find(8) == nullptr);
+  for (uint64_t i = 100; i < 300; ++i) REQUIRE(map.Insert(i, i * 2));
+  REQUIRE(map.Find(7));
+  CHECK(*map.Find(7) == 123);
+  map.ResetGeneration();
+  CHECK(map.Find(7) == nullptr);
+  REQUIRE(map.FindOrInsertWith(7, make).inserted);
+}

@@ -591,3 +591,30 @@ TEST_CASE("Native Boolean transport preserves both full shader banks", "[gta4-na
   }
   CHECK(gta4::PackNativeShaderBooleans(0x902u, 2u) == 0x00020902u);
 }
+
+TEST_CASE("Constant-only delta agrees with full delta across bit patterns", "[dirty-state]") {
+  using namespace rex::graphics::gta4_native;
+  const std::array<DirtyBitSpan, 1> vs{{{0, 0, 64, 0, true}}};
+  const std::array<DirtyBitSpan, 1> ps{{{1, 0, 64, 0, false}}};
+  DirtyStateLayout layout{};
+  layout.vertex_constants = {vs, 64};
+  layout.pixel_constants = {ps, 64};
+  REQUIRE(ValidateDirtyStateLayout(layout).valid());
+  DirtyRangeSet vertex, pixel;
+  DirtyDeltaScratch scratch;
+  uint64_t random = 0x123456789abcdefULL;
+  for (unsigned i = 0; i < 1000; ++i) {
+    random ^= random << 13; random ^= random >> 7; random ^= random << 17;
+    NativeDirtyWords words{random, ~random, 0, 0, 0};
+    auto full = BuildDirtyStateDelta(words, layout);
+    REQUIRE(full.valid());
+    BuildDirtyConstantRangesUnchecked(words, layout, vertex, pixel, scratch);
+    CHECK(vertex.ranges == full.delta.vertex_constant_ranges.ranges);
+    CHECK(pixel.ranges == full.delta.pixel_constant_ranges.ranges);
+  }
+  layout.vertex_constants = {};
+  layout.pixel_constants = {};
+  BuildDirtyConstantRangesUnchecked({}, layout, vertex, pixel, scratch);
+  CHECK(vertex.ranges.empty());
+  CHECK(pixel.ranges.empty());
+}
